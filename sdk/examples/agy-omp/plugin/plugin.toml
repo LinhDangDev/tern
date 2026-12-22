@@ -1,0 +1,7 @@
+schema = 1
+id = "agy-omp"
+name = "Antigravity OMP"
+version = "0.1.0"
+description = "Launch Google Antigravity with OMP-style Tern Surface Protocol UI."
+icon = "sparkle"
+window = "window.luau"
