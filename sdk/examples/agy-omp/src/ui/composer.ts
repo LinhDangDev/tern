@@ -21,6 +21,7 @@ export interface ComposerContext {
    hasModalOverlay: boolean;
    modelLabel: string;
    modeLabel: string;
+   isYoloMode?: boolean;
    effortLevel: string | null;
    hasModeOption: boolean;
    hasEffortOption: boolean;
@@ -475,6 +476,25 @@ export function buildDockRegion(ctx: ComposerContext): TspNode {
 
    // Mode selector chip
    if (!ctx.connecting && ctx.hasModeOption) {
+      const isYolo = ctx.isYoloMode === true || ctx.modeLabel.toLowerCase() === 'yolo';
+      const modeChildren: TspNode[] = [];
+      if (isYolo) {
+         modeChildren.push({
+            id: 'dock.composer.bar.mode.icon',
+            k: 'icon',
+            p: { name: 'bolt', key: 'icon', tone: 'warning' },
+         });
+      }
+      modeChildren.push({
+         id: 'dock.composer.bar.mode.name',
+         k: 'text',
+         p: {
+            text: ctx.modeLabel,
+            key: 'name',
+            wrap: 'none',
+            ...(isYolo ? { tone: 'warning' } : {}),
+         },
+      });
       barChildren.push({
          id: 'dock.composer.bar.mode',
          k: 'row',
@@ -483,16 +503,13 @@ export function buildDockRegion(ctx: ComposerContext): TspNode {
             gap: 'xs',
             key: 'mode',
             role: 'omp.composer.mode',
-            title: `Mode: ${ctx.modeLabel} · click to switch`,
+            ...(isYolo ? { tone: 'warning' } : {}),
+            title: isYolo
+               ? 'Mode: YOLO (auto-approving all permissions) · click to switch'
+               : `Mode: ${ctx.modeLabel} · click to switch`,
             actions: { click: 'open-mode' },
          },
-         c: [
-            {
-               id: 'dock.composer.bar.mode.name',
-               k: 'text',
-               p: { text: ctx.modeLabel, key: 'name', wrap: 'none' },
-            },
-         ],
+         c: modeChildren,
       });
    }
 

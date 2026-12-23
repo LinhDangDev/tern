@@ -1,84 +1,135 @@
 import { describe, expect, test } from 'bun:test';
-import { TspClient } from '../src/tsp/client.ts';
-import { diffChildren } from '../src/tsp/differ.ts';
-import type { SurfaceOpenOptions, TspNode } from '../src/tsp/types.ts';
+import type { TspNode } from '../src/tsp/types.ts';
+import {
+   createTspHarness,
+   parseApcFrames,
+   startConnected,
+   tspFrame,
+   type TspHarness,
+   waitFor,
+} from './fake-tern.ts';
 
-describe('TSP Differ', () => {
-   test('emits text append when md text grows by a suffix', () => {
-      const prev: TspNode[] = [
-         { id: 'main', k: 'col', c: [{ id: 'm1', k: 'md', p: { text: 'Hello', stream: true } }] },
-      ];
-      const next: TspNode[] = [
-         {
-            id: 'main',
-            k: 'col',
-            c: [{ id: 'm1', k: 'md', p: { text: 'Hello world!', stream: true } }],
-         },
-      ];
+function node(
+   id: string,
+   kind: string,
+   props: Record<string, unknown> = {},
+   children: TspNode[] = []
+): TspNode {
+   return {
+      id,
+      k: kind,
+      ...(Object.keys(props).length > 0 ? { p: props } : {}),
+      ...(children.length > 0 ? { c: children } : {}),
+   };
+}
 
-      const ops = diffChildren('s1', prev, next);
-      expect(ops).toEqual([['text', 'm1', 'append', ' world!']]);
-   });
+interface FrameBody {
+   sf: string;
+   s: number;
+   ops: unknown[][];
+}
 
-   test('emits del and add when children change', () => {
-      const prev: TspNode[] = [
-         { id: 'main', k: 'col', c: [{ id: 'a', k: 'text', p: { text: 'one' } }] },
-      ];
-      const next: TspNode[] = [
-         {
-            id: 'main',
-            k: 'col',
-            c: [
-               { id: 'a', k: 'text', p: { text: 'one' } },
-               { id: 'b', k: 'text', p: { text: 'two' } },
-            ],
-         },
-      ];
+function framesOf(harness: TspHarness): FrameBody[] {
+   return parseApcFrames(harness.output.text())
+      .filter(frame => frame.verb === 'f')
+      .map(frame => JSON.parse(frame.body) as FrameBody);
+}
 
-      const ops = diffChildren('s1', prev, next);
-      expect(ops).toEqual([['add', 'b', 'main', null, { id: 'b', k: 'text', p: { text: 'two' } }]]);
-   });
+describe('TspClient rendering through the Tern SDK View/Surface', () => {
+   test('emits text append ops when streamed markdown grows by a suffix', async () => {
+      const harness = createTspHarness();
+      await startConnected(harness);
+      harness.output.clear();
 
-   test('deletes removed props via null patch', () => {
-      const prev: TspNode[] = [{ id: 'm1', k: 'md', p: { text: 'hi', stream: true } }];
-      const next: TspNode[] = [{ id: 'm1', k: 'md', p: { text: 'hi' } }];
-      const ops = diffChildren('main', prev, next);
-      expect(ops).toEqual([['set', 'm1', { stream: null }]]);
-   });
-});
-
-describe('TSP Client sendStylesheet', () => {
-   test('emits tsp;s APC frames when open, queues during pendingOpen, and supports css removal', () => {
-      const client = new TspClient('acp', {
-         onKey: () => {},
-         onPaste: () => {},
-         onEvent: () => {},
+      harness.client.render({
+         main: node('main', 'col', {}, [node('main.m1', 'md', { text: 'Hello', stream: true })]),
       });
-      const frames: string[] = [];
-      const internal = client as unknown as {
-         writeRaw: (data: string) => void;
-         surfaceOpen: boolean;
-         pendingOpen: { openOpts: SurfaceOpenOptions } | null;
-         openSurface: (opts: SurfaceOpenOptions) => void;
-      };
-      internal.writeRaw = (data: string) => {
-         frames.push(data);
-      };
+      const first = framesOf(harness);
+      expect(first.length).toBe(1);
+      expect(first[0]?.s).toBe(1);
+      expect(first[0]?.ops[0]?.[0]).toBe('add');
+      expect(first[0]?.ops[0]?.[1]).toBe('main');
+      expect(first[0]?.ops[0]?.[2]).toBe('acp');
 
-      // Queues stylesheet while surface open is pending handshake
-      internal.pendingOpen = { openOpts: { id: 'acp', mode: 'inline' } };
-      client.sendStylesheet('agy-omp', '.card { opacity: 1; }');
-      expect(frames).toEqual([]);
+      harness.output.clear();
+      harness.client.render({
+         main: node('main', 'col', {}, [
+            node('main.m1', 'md', { text: 'Hello world!', stream: true }),
+         ]),
+      });
+      const second = framesOf(harness);
+      expect(second.length).toBe(1);
+      expect(second[0]?.s).toBe(2);
+      expect(second[0]?.ops).toEqual([['text', 'main.m1', 'append', ' world!']]);
+      harness.client.close(false);
+   });
 
-      // Opening the surface emits `o` and flushes queued `s` stylesheet
-      internal.openSurface({ id: 'acp', mode: 'inline' });
-      expect(frames.length).toBe(2);
-      expect(frames[1]).toBe(
-         '\x1b_tsp;s;{"sf":"acp","name":"agy-omp","css":".card { opacity: 1; }"}\x1b\\'
-      );
+   test('deletes removed props and replaces removed children with new ones', async () => {
+      const harness = createTspHarness();
+      await startConnected(harness);
 
-      // Direct stylesheet removal when already open emits css: null
-      client.sendStylesheet('agy-omp', null);
-      expect(frames[2]).toBe('\x1b_tsp;s;{"sf":"acp","name":"agy-omp","css":null}\x1b\\');
+      harness.client.render({
+         main: node('main', 'col', {}, [node('main.a', 'md', { text: 'hi', stream: true })]),
+      });
+      harness.output.clear();
+      harness.client.render({
+         main: node('main', 'col', {}, [node('main.a', 'md', { text: 'hi' })]),
+      });
+      const propFrames = framesOf(harness);
+      expect(propFrames[0]?.ops).toEqual([['set', 'main.a', { stream: null }]]);
+      harness.input.emit(tspFrame('e', { ev: 'ack', sf: 'acp', s: 2 }));
+
+      harness.output.clear();
+      harness.client.render({
+         main: node('main', 'col', {}, [node('main.b', 'md', { text: 'two' })]),
+      });
+      const childFrames = framesOf(harness);
+      expect(childFrames[0]?.ops[0]).toEqual(['del', 'main.a']);
+      expect(childFrames[0]?.ops[1]?.[0]).toBe('add');
+      expect(childFrames[0]?.ops[1]?.[1]).toBe('main.b');
+      expect(childFrames[0]?.ops[1]?.[2]).toBe('main');
+      expect(childFrames[0]?.ops[1]?.[3]).toBeNull();
+      harness.client.close(false);
+   });
+
+   test('sends focus and reveal ops in frames', async () => {
+      const harness = createTspHarness();
+      await startConnected(harness);
+
+      harness.output.clear();
+      harness.client.focus('dock.composer.line.input');
+      expect(framesOf(harness).at(-1)?.ops).toEqual([['focus', 'dock.composer.line.input']]);
+
+      harness.output.clear();
+      harness.client.reveal('main.tool:1', 'end');
+      expect(framesOf(harness).at(-1)?.ops).toEqual([['reveal', 'main.tool:1', 'end']]);
+      harness.client.close(false);
+   });
+
+   test('queues stylesheets during handshake, flushes after open, and removes with css null', async () => {
+      const harness = createTspHarness({ autoHello: false });
+      harness.client.start({ id: 'acp', mode: 'inline' });
+      harness.client.sendStylesheet('agy-omp', '.card { opacity: 1; }');
+      harness.client.sendStylesheet('!!!', 'ignored');
+      harness.replyHello();
+      await waitFor(() => harness.hellos.length === 1);
+
+      const frames = parseApcFrames(harness.output.text());
+      const styles = frames
+         .filter(frame => frame.verb === 's')
+         .map(frame => JSON.parse(frame.body) as Record<string, unknown>);
+      expect(styles).toEqual([{ sf: 'acp', name: 'agy-omp', css: '.card { opacity: 1; }' }]);
+      const openIdx = frames.findIndex(frame => frame.verb === 'o');
+      const styleIdx = frames.findIndex(frame => frame.verb === 's');
+      expect(openIdx).toBeGreaterThanOrEqual(0);
+      expect(styleIdx).toBeGreaterThan(openIdx);
+
+      harness.output.clear();
+      harness.client.sendStylesheet('agy-omp', null);
+      const removal = parseApcFrames(harness.output.text())
+         .filter(frame => frame.verb === 's')
+         .map(frame => JSON.parse(frame.body) as Record<string, unknown>);
+      expect(removal).toEqual([{ sf: 'acp', name: 'agy-omp' }]);
+      harness.client.close(false);
    });
 });

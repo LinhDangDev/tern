@@ -76,13 +76,6 @@ export interface KeyEvent {
    meta: boolean;
 }
 
-export type ParsedInput =
-   | { type: 'tsp-reply'; payload: TspHelloReply | Record<string, unknown> }
-   | { type: 'tsp-event'; payload: TspEvent }
-   | { type: 'da1' }
-   | { type: 'paste'; text: string }
-   | { type: 'key'; key: KeyEvent };
-
 export interface SurfaceOpenOptions {
    id: string;
    mode?: 'inline' | 'screen' | 'flow';

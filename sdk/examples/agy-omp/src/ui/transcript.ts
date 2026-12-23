@@ -99,6 +99,7 @@ export interface UiSettings {
    attachmentStyle?: 'tile' | 'chip' | 'pill';
    autocompleteStyle?: 'bar' | 'list';
    hostChips?: Array<'place' | 'git' | 'pull'>;
+   defaultMode?: string;
    renderSvg?: boolean;
    renderMermaid?: boolean;
    renderEmbeds?: boolean;

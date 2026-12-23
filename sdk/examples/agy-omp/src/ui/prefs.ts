@@ -5,6 +5,7 @@ import {
    matchOrchestratorPreset,
    ORCHESTRATOR_PRESETS,
 } from '../acp/agy-settings.ts';
+import { YOLO_MODE_DESCRIPTION, YOLO_MODE_ID, YOLO_MODE_LABEL } from '../acp/omp-settings.ts';
 import {
    type AcpConfigOption,
    type AcpLegacyModelState,
@@ -210,25 +211,38 @@ function buildModelChoices(ctx: PrefsBuildContext): PrefsChoiceOption[] {
 }
 
 function buildModeChoices(ctx: PrefsBuildContext): PrefsChoiceOption[] {
+   const choices: PrefsChoiceOption[] = [];
    const modeOpt = ctx.configOptions.find(isModeConfig);
    if (modeOpt && modeOpt.type === 'select') {
       const flat = flattenConfigOptions(modeOpt.options);
-      if (flat.length > 0) {
-         return flat.map(o => ({
+      for (const o of flat) {
+         choices.push({
             value: o.value,
             label: o.name,
             ...(o.description ? { detail: o.description } : {}),
-         }));
+         });
       }
    }
-   if (ctx.modes && ctx.modes.availableModes.length > 0) {
-      return ctx.modes.availableModes.map(m => ({
-         value: m.id,
-         label: m.name,
-         ...(m.description ? { detail: m.description } : {}),
-      }));
+   if (choices.length === 0 && ctx.modes && ctx.modes.availableModes.length > 0) {
+      for (const m of ctx.modes.availableModes) {
+         choices.push({
+            value: m.id,
+            label: m.name,
+            ...(m.description ? { detail: m.description } : {}),
+         });
+      }
    }
-   return [{ value: 'default', label: 'Default' }];
+   if (choices.length === 0) {
+      choices.push({ value: 'default', label: 'Default' });
+   }
+   if (!choices.some(c => c.value.toLowerCase() === YOLO_MODE_ID)) {
+      choices.push({
+         value: YOLO_MODE_ID,
+         label: YOLO_MODE_LABEL,
+         detail: YOLO_MODE_DESCRIPTION,
+      });
+   }
+   return choices;
 }
 
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {

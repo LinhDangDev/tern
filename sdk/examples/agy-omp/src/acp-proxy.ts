@@ -14,9 +14,6 @@
  *    - Normalizes `/skill:<name>` (leading or inline) & expands local-only `SKILL.md` skills on prompt
  */
 
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { checkAgyAuthStatus, runAgyLogin, runAgyLogout } from './acp/agy-auth.ts';
 import type { AgyOrchestratorConfig } from './acp/agy-settings.ts';
 import {
@@ -33,21 +30,37 @@ import {
    updateAgyCliSettings,
 } from './acp/agy-settings.ts';
 import { fetchAgyUsage, formatUsageMarkdown } from './acp/agy-usage.ts';
+import {
+   ensureYoloInSelectOptions,
+   isModeConfigOption,
+   isModelConfigOption,
+   isYoloModeId,
+   pickAutoApproveOption,
+   readOmpSettings,
+   readSavedMode,
+   resolveCanonicalModeId,
+   resolveYoloBackingMode,
+   saveDefaultMode,
+   YOLO_MODE_DESCRIPTION,
+   YOLO_MODE_ID,
+   YOLO_MODE_LABEL,
+} from './acp/omp-settings.ts';
 import type {
    AcpAvailableCommand,
    AcpConfigOption,
    AcpContentBlock,
    AcpLegacyModel,
+   AcpNewSessionResult,
    AcpPermissionOption,
    AcpRequestPermissionParams,
+   AcpSessionModeState,
+   AcpSessionUpdate,
    JsonRpcId,
    JsonRpcNotification,
    JsonRpcRequest,
    JsonRpcResponse,
-   AcpNewSessionResult,
-   AcpSessionUpdate,
 } from './acp/types.ts';
-import { flattenConfigOptions, selectAutoApproveOption } from './acp/types.ts';
+import { flattenConfigOptions } from './acp/types.ts';
 import { CommandRegistry, scanLocalSkills } from './commands/registry.ts';
 import { runBtwQuestion } from './features/btw.ts';
 import { CheckpointManager } from './features/checkpoints.ts';
@@ -118,8 +131,11 @@ export interface SessionTrack {
    busy: boolean;
    rawConfigOptions: AcpConfigOption[];
    legacyModels: AcpLegacyModel[];
+   legacyModes: AcpSessionModeState | null;
    currentModelValue: string;
    currentModeValue: string;
+   yoloMode: boolean;
+   lastNonYoloModeValue: string;
    registry: CommandRegistry;
    rawAcpCommands: AcpAvailableCommand[];
    activeTurn: ActiveTurnStream | null;
@@ -187,36 +203,23 @@ function readProxyVisualSettings(): {
    autoGraph: AutoGraphMode;
    svgFormat: SvgOutputFormat;
 } {
-   try {
-      const raw = readFileSync(join(homedir(), '.agy-omp-settings.json'), 'utf8');
-      const parsed = JSON.parse(raw) as {
-         renderSvg?: boolean;
-         renderMermaid?: boolean;
-         renderEmbeds?: boolean;
-         questionPopup?: boolean;
-         autoGraph?: AutoGraphMode;
-         svgFormat?: SvgOutputFormat;
-      };
-      return {
-         renderSvg: parsed.renderSvg !== false,
-         renderMermaid: parsed.renderMermaid !== false,
-         renderEmbeds: parsed.renderEmbeds !== false,
-         questionPopup: parsed.questionPopup !== false,
-         autoGraph:
-            parsed.autoGraph === 'always' || parsed.autoGraph === 'off' ? parsed.autoGraph : 'auto',
-         svgFormat:
-            parsed.svgFormat === 'png' || process.env.AGY_OMP_SVG_PNG === '1' ? 'png' : 'svg',
-      };
-   } catch {
-      return {
-         renderSvg: true,
-         renderMermaid: true,
-         renderEmbeds: true,
-         questionPopup: true,
-         autoGraph: 'auto',
-         svgFormat: process.env.AGY_OMP_SVG_PNG === '1' ? 'png' : 'svg',
-      };
-   }
+   const parsed = readOmpSettings() as {
+      renderSvg?: boolean;
+      renderMermaid?: boolean;
+      renderEmbeds?: boolean;
+      questionPopup?: boolean;
+      autoGraph?: AutoGraphMode;
+      svgFormat?: SvgOutputFormat;
+   };
+   return {
+      renderSvg: parsed.renderSvg !== false,
+      renderMermaid: parsed.renderMermaid !== false,
+      renderEmbeds: parsed.renderEmbeds !== false,
+      questionPopup: parsed.questionPopup !== false,
+      autoGraph:
+         parsed.autoGraph === 'always' || parsed.autoGraph === 'off' ? parsed.autoGraph : 'auto',
+      svgFormat: parsed.svgFormat === 'png' || process.env.AGY_OMP_SVG_PNG === '1' ? 'png' : 'svg',
+   };
 }
 
 /**
@@ -261,21 +264,48 @@ export function buildAcpQuestionPermissionParams(
    };
 }
 
+export function buildEnrichedLegacyModes(
+   rawModes: AcpSessionModeState | null | undefined,
+   yoloMode = false
+): AcpSessionModeState | null | undefined {
+   if (!rawModes) return rawModes;
+   const availableModes = [...rawModes.availableModes];
+   if (!availableModes.some(m => isYoloModeId(m.id))) {
+      availableModes.push({
+         id: YOLO_MODE_ID,
+         name: YOLO_MODE_LABEL,
+         description: YOLO_MODE_DESCRIPTION,
+      });
+   }
+   return {
+      currentModeId: yoloMode ? YOLO_MODE_ID : rawModes.currentModeId,
+      availableModes,
+   };
+}
+
 export function buildEnrichedConfigOptions(
    rawConfigOptions: AcpConfigOption[],
    legacyModels: AcpLegacyModel[],
-   orch: AgyOrchestratorConfig
+   orch: AgyOrchestratorConfig,
+   yoloMode = false
 ): AcpConfigOption[] {
-   const base = rawConfigOptions.filter(
-      o =>
-         o.id !== ORCH_PRESET_CONFIG_ID &&
-         o.id !== ORCH_PLANNER_CONFIG_ID &&
-         o.id !== ORCH_EXECUTOR_CONFIG_ID
-   );
+   const base = rawConfigOptions
+      .filter(
+         o =>
+            o.id !== ORCH_PRESET_CONFIG_ID &&
+            o.id !== ORCH_PLANNER_CONFIG_ID &&
+            o.id !== ORCH_EXECUTOR_CONFIG_ID
+      )
+      .map(o => {
+         if (!isModeConfigOption(o) || o.type !== 'select') return o;
+         return {
+            ...o,
+            options: ensureYoloInSelectOptions(o.options),
+            ...(yoloMode ? { currentValue: YOLO_MODE_ID } : {}),
+         };
+      });
 
-   const modelOpt =
-      base.find(o => o.category === 'model') ??
-      base.find(o => /model/i.test(o.id) && o.type === 'select');
+   const modelOpt = base.find(isModelConfigOption);
    const currentModelVal = modelOpt ? String(modelOpt.currentValue) : '';
    const flatModels = modelOpt ? flattenConfigOptions(modelOpt.options) : [];
    const currentModelName =
@@ -360,6 +390,11 @@ export function buildTernAvailableCommands(registry: CommandRegistry): AcpAvaila
       {
          name: 'usage',
          description: '[AGY] Show Google Antigravity 5h & weekly quota usage (live, zero tokens)',
+      },
+      {
+         name: 'yolo',
+         description: '[AGY] Toggle YOLO mode (auto-approve all tool permissions, zero tokens)',
+         input: { hint: '[on | off | status]' },
       },
       {
          name: 'login',
@@ -491,6 +526,9 @@ export function rewritePromptBlocks(
       }
       if (token === 'usage' || token === 'quota') {
          return { blocks, localCommand: { cmd: 'usage', arg } };
+      }
+      if (token === 'yolo') {
+         return { blocks, localCommand: { cmd: 'yolo', arg } };
       }
       if (token === 'login' || token === 'signin' || token === 'auth') {
          return { blocks, localCommand: { cmd: 'login', arg } };
@@ -1043,6 +1081,10 @@ export class AgyAcpProxy {
             await this.handleSetConfigOption(clientId, params);
             return;
          }
+         if (method === 'session/set_mode') {
+            await this.handleSessionSetMode(clientId, params);
+            return;
+         }
          if (method === 'session/prompt') {
             await this.handleSessionPrompt(clientId, params);
             return;
@@ -1134,8 +1176,22 @@ export class AgyAcpProxy {
          }
       }
 
+      const savedMode = readSavedMode();
+      if (savedMode) {
+         await this.applyModeToTrack(track, savedMode, false).catch(() => {});
+      }
+
       const orch = this.readOrchestratorConfigSafe();
-      const enriched = buildEnrichedConfigOptions(track.rawConfigOptions, track.legacyModels, orch);
+      const enriched = buildEnrichedConfigOptions(
+         track.rawConfigOptions,
+         track.legacyModels,
+         orch,
+         track.yoloMode
+      );
+      const enrichedModes = buildEnrichedLegacyModes(
+         track.legacyModes ?? (res.modes as AcpSessionModeState | null | undefined),
+         track.yoloMode
+      );
 
       this.sendToClient({
          jsonrpc: '2.0',
@@ -1143,6 +1199,7 @@ export class AgyAcpProxy {
          result: {
             ...res,
             configOptions: enriched,
+            ...(res.modes !== undefined ? { modes: enrichedModes } : {}),
          },
       });
 
@@ -1169,8 +1226,22 @@ export class AgyAcpProxy {
       const track = this.registerSession(sid, cwd, res, params);
       track.hasTurns = true;
 
+      const savedMode = readSavedMode();
+      if (savedMode) {
+         await this.applyModeToTrack(track, savedMode, false).catch(() => {});
+      }
+
       const orch = this.readOrchestratorConfigSafe();
-      const enriched = buildEnrichedConfigOptions(track.rawConfigOptions, track.legacyModels, orch);
+      const enriched = buildEnrichedConfigOptions(
+         track.rawConfigOptions,
+         track.legacyModels,
+         orch,
+         track.yoloMode
+      );
+      const enrichedModes = buildEnrichedLegacyModes(
+         track.legacyModes ?? (res.modes as AcpSessionModeState | null | undefined),
+         track.yoloMode
+      );
 
       this.sendToClient({
          jsonrpc: '2.0',
@@ -1178,6 +1249,7 @@ export class AgyAcpProxy {
          result: {
             ...res,
             configOptions: enriched,
+            ...(res.modes !== undefined ? { modes: enrichedModes } : {}),
          },
       });
 
@@ -1200,6 +1272,8 @@ export class AgyAcpProxy {
       const legacyModels = Array.isArray(res.models?.availableModels)
          ? (res.models.availableModels as AcpLegacyModel[])
          : [];
+      const legacyModes =
+         res.modes && typeof res.modes === 'object' ? (res.modes as AcpSessionModeState) : null;
 
       const existing = this.sessionsByClient.get(sid);
       const track: SessionTrack = existing ?? {
@@ -1210,8 +1284,11 @@ export class AgyAcpProxy {
          busy: false,
          rawConfigOptions: [],
          legacyModels: [],
+         legacyModes: null,
          currentModelValue: '',
          currentModeValue: 'default',
+         yoloMode: false,
+         lastNonYoloModeValue: 'default',
          registry: new CommandRegistry(),
          rawAcpCommands: [],
          activeTurn: null,
@@ -1233,6 +1310,7 @@ export class AgyAcpProxy {
          track.openParams = extractSessionOpenParams(openParams);
       }
       if (legacyModels.length > 0) track.legacyModels = legacyModels;
+      if (legacyModes) track.legacyModes = legacyModes;
       this.updateTrackConfig(track, rawConfigOptions);
 
       this.sessionsByClient.set(sid, track);
@@ -1242,14 +1320,111 @@ export class AgyAcpProxy {
 
    private updateTrackConfig(track: SessionTrack, rawConfigOptions: AcpConfigOption[]): void {
       track.rawConfigOptions = rawConfigOptions;
-      const mOpt =
-         rawConfigOptions.find(o => o.category === 'model') ??
-         rawConfigOptions.find(o => /model/i.test(o.id) && o.type === 'select');
+      const mOpt = rawConfigOptions.find(isModelConfigOption);
       if (mOpt) track.currentModelValue = String(mOpt.currentValue);
-      const modeOpt =
-         rawConfigOptions.find(o => o.category === 'mode') ??
-         rawConfigOptions.find(o => /^mode$/i.test(o.id) && o.type === 'select');
-      if (modeOpt) track.currentModeValue = String(modeOpt.currentValue);
+      const modeOpt = rawConfigOptions.find(isModeConfigOption);
+      if (modeOpt) {
+         track.currentModeValue = String(modeOpt.currentValue);
+         if (
+            !track.yoloMode &&
+            track.currentModeValue &&
+            track.currentModeValue.toLowerCase() !== 'plan' &&
+            !isYoloModeId(track.currentModeValue)
+         ) {
+            track.lastNonYoloModeValue = track.currentModeValue;
+         }
+      }
+   }
+
+   private async setUpstreamModeForTrack(
+      track: SessionTrack,
+      modeId: string,
+      preferLegacyRpc = false
+   ): Promise<void> {
+      const modeOpt = track.rawConfigOptions.find(isModeConfigOption);
+      if (modeOpt && !preferLegacyRpc) {
+         const res = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
+            'session/set_config_option',
+            { sessionId: track.upstreamSessionId, configId: modeOpt.id, value: modeId }
+         );
+         if (Array.isArray(res?.configOptions)) {
+            this.updateTrackConfig(track, res.configOptions);
+         } else {
+            modeOpt.currentValue = modeId;
+            track.currentModeValue = modeId;
+         }
+         return;
+      }
+
+      if (track.legacyModes || preferLegacyRpc) {
+         await this.requestUpstream('session/set_mode', {
+            sessionId: track.upstreamSessionId,
+            modeId,
+         });
+         if (track.legacyModes) {
+            track.legacyModes = { ...track.legacyModes, currentModeId: modeId };
+         }
+         if (modeOpt) {
+            modeOpt.currentValue = modeId;
+         }
+         track.currentModeValue = modeId;
+         return;
+      }
+
+      if (modeOpt) {
+         const res = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
+            'session/set_config_option',
+            { sessionId: track.upstreamSessionId, configId: modeOpt.id, value: modeId }
+         );
+         if (Array.isArray(res?.configOptions)) {
+            this.updateTrackConfig(track, res.configOptions);
+         } else {
+            modeOpt.currentValue = modeId;
+            track.currentModeValue = modeId;
+         }
+      }
+   }
+
+   private async applyModeToTrack(
+      track: SessionTrack,
+      modeId: string,
+      persist: boolean,
+      preferLegacyRpc = false
+   ): Promise<void> {
+      const target = resolveCanonicalModeId(
+         modeId,
+         track.rawConfigOptions,
+         track.legacyModes?.availableModes
+      );
+      if (!target) return;
+
+      if (isYoloModeId(target)) {
+         const cur = track.currentModeValue;
+         if (cur && cur.toLowerCase() !== 'plan' && !isYoloModeId(cur)) {
+            track.lastNonYoloModeValue = cur;
+         }
+         track.yoloMode = true;
+         const backing = resolveYoloBackingMode(
+            track.rawConfigOptions,
+            track.legacyModes?.availableModes
+         );
+         if (backing && track.currentModeValue !== backing) {
+            await this.setUpstreamModeForTrack(track, backing, preferLegacyRpc);
+         }
+         if (persist) {
+            saveDefaultMode(YOLO_MODE_ID);
+         }
+         return;
+      }
+
+      track.yoloMode = false;
+      await this.setUpstreamModeForTrack(track, target, preferLegacyRpc);
+      if (target.toLowerCase() !== 'plan') {
+         track.lastNonYoloModeValue = target;
+      }
+      if (persist) {
+         saveDefaultMode(target);
+      }
    }
 
    private async handleSetConfigOption(
@@ -1339,7 +1514,39 @@ export class AgyAcpProxy {
          return;
       }
 
-      // 2. Upstream ACP config option (`model`, `thought_level`, `mode`, etc.)
+      // 2. Proxy-managed execution mode (virtual YOLO + defaultMode persistence)
+      const modeOpt = track?.rawConfigOptions.find(isModeConfigOption);
+      const isModeOption = Boolean(modeOpt ? configId === modeOpt.id : /^mode$/i.test(configId));
+
+      if (track && isModeOption && typeof value === 'string') {
+         const wasYolo = track.yoloMode;
+         await this.applyModeToTrack(track, value, true);
+         const orch = this.readOrchestratorConfigSafe();
+         const enriched = buildEnrichedConfigOptions(
+            track.rawConfigOptions,
+            track.legacyModels,
+            orch,
+            track.yoloMode
+         );
+         this.sendToClient({
+            jsonrpc: '2.0',
+            id: clientId,
+            result: { configOptions: enriched },
+         });
+         if (track.yoloMode !== wasYolo) {
+            this.emitSessionUpdate(track.clientSessionId, {
+               sessionUpdate: 'notice',
+               severity: track.yoloMode ? 'warning' : 'info',
+               title: track.yoloMode ? 'YOLO mode enabled' : 'YOLO mode disabled',
+               description: track.yoloMode
+                  ? 'Auto-approving all tool permission requests'
+                  : `Switched to ${track.currentModeValue}`,
+            });
+         }
+         return;
+      }
+
+      // 3. Upstream ACP config option (`model`, `thought_level`, etc.)
       const upstreamSid = track?.upstreamSessionId ?? clientSid;
       const res = await this.requestUpstream<Pick<AcpNewSessionResult, 'configOptions'>>(
          'session/set_config_option',
@@ -1359,7 +1566,8 @@ export class AgyAcpProxy {
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
-            orch
+            orch,
+            track.yoloMode
          );
          this.sendToClient({
             jsonrpc: '2.0',
@@ -1370,6 +1578,47 @@ export class AgyAcpProxy {
       }
 
       this.sendToClient({ jsonrpc: '2.0', id: clientId, result: res });
+   }
+
+   private async handleSessionSetMode(
+      clientId: JsonRpcId,
+      params: Record<string, unknown>
+   ): Promise<void> {
+      const clientSid = String(params.sessionId ?? '');
+      const modeId = String(params.modeId ?? '');
+      const track = this.sessionsByClient.get(clientSid);
+
+      if (!track) {
+         const result = await this.requestUpstream('session/set_mode', params);
+         this.sendToClient({ jsonrpc: '2.0', id: clientId, result });
+         return;
+      }
+
+      const wasYolo = track.yoloMode;
+      await this.applyModeToTrack(track, modeId, true, true);
+
+      const orch = this.readOrchestratorConfigSafe();
+      const enriched = buildEnrichedConfigOptions(
+         track.rawConfigOptions,
+         track.legacyModels,
+         orch,
+         track.yoloMode
+      );
+      this.sendToClient({ jsonrpc: '2.0', id: clientId, result: {} });
+      this.emitSessionUpdate(track.clientSessionId, {
+         sessionUpdate: 'config_option_update',
+         configOptions: enriched,
+      });
+      if (track.yoloMode !== wasYolo) {
+         this.emitSessionUpdate(track.clientSessionId, {
+            sessionUpdate: 'notice',
+            severity: track.yoloMode ? 'warning' : 'info',
+            title: track.yoloMode ? 'YOLO mode enabled' : 'YOLO mode disabled',
+            description: track.yoloMode
+               ? 'Auto-approving all tool permission requests'
+               : `Switched to ${track.currentModeValue}`,
+         });
+      }
    }
 
    private persistActiveModelName(track: SessionTrack): void {
@@ -1403,7 +1652,8 @@ export class AgyAcpProxy {
       }
       const oldUpstream = track.upstreamSessionId;
       const targetModel = track.currentModelValue;
-      const targetMode = track.currentModeValue;
+      const wasYolo = track.yoloMode;
+      const targetMode = wasYolo ? YOLO_MODE_ID : track.currentModeValue;
       const targetEffortOpt = track.rawConfigOptions.find(o => o.category === 'thought_level');
       const targetEffort = targetEffortOpt ? String(targetEffortOpt.currentValue) : undefined;
       const openBase = buildOpenRequestParams(track.openParams);
@@ -1461,11 +1711,15 @@ export class AgyAcpProxy {
          if (Array.isArray(res.models?.availableModels)) {
             track.legacyModels = res.models.availableModels;
          }
+         if (res.modes && typeof res.modes === 'object') {
+            track.legacyModes = res.modes as AcpSessionModeState;
+         }
 
          if (targetModel && targetModel !== track.currentModelValue) {
+            const modelConfigId = track.rawConfigOptions.find(isModelConfigOption)?.id ?? 'model';
             const sw = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
                'session/set_config_option',
-               { sessionId: newUpstream, configId: 'model', value: targetModel }
+               { sessionId: newUpstream, configId: modelConfigId, value: targetModel }
             ).catch(() => null);
             if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
          }
@@ -1483,12 +1737,11 @@ export class AgyAcpProxy {
                if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
             }
          }
-         if (targetMode && targetMode !== 'default' && targetMode !== track.currentModeValue) {
-            const sw = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
-               'session/set_config_option',
-               { sessionId: newUpstream, configId: 'mode', value: targetMode }
-            ).catch(() => null);
-            if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
+         if (
+            targetMode &&
+            (wasYolo || (targetMode !== 'default' && targetMode !== track.currentModeValue))
+         ) {
+            await this.applyModeToTrack(track, targetMode, false).catch(() => {});
          }
          this.publishAvailableCommands(track);
          return { ok: true };
@@ -1755,6 +2008,53 @@ export class AgyAcpProxy {
          const snapshot = await fetchAgyUsage({ binary: this.agyBinary });
          return formatUsageMarkdown(snapshot, track.currentModelValue);
       }
+      if (cmd === 'yolo') {
+         const sub = arg.trim().toLowerCase();
+         if (sub === 'status') {
+            return track.yoloMode
+               ? `**YOLO mode is ON** (backing mode: \`${track.currentModeValue}\`, saved default: \`${readSavedMode() ?? 'none'}\`).`
+               : `**YOLO mode is OFF** (active mode: \`${track.currentModeValue}\`, saved default: \`${readSavedMode() ?? 'none'}\`).`;
+         }
+
+         let enable: boolean;
+         if (sub === 'on' || sub === 'enable') {
+            enable = true;
+         } else if (sub === 'off' || sub === 'disable') {
+            enable = false;
+         } else if (!sub) {
+            enable = !track.yoloMode;
+         } else {
+            return `Unknown \`/yolo\` option \`${arg.trim()}\`. Usage: \`/yolo [on | off | status]\`.`;
+         }
+
+         const target = enable
+            ? YOLO_MODE_ID
+            : track.lastNonYoloModeValue && !isYoloModeId(track.lastNonYoloModeValue)
+              ? track.lastNonYoloModeValue
+              : 'default';
+
+         await this.applyModeToTrack(track, target, true);
+
+         const orch = this.readOrchestratorConfigSafe();
+         const enriched = buildEnrichedConfigOptions(
+            track.rawConfigOptions,
+            track.legacyModels,
+            orch,
+            track.yoloMode
+         );
+         this.emitSessionUpdate(track.clientSessionId, {
+            sessionUpdate: 'config_option_update',
+            configOptions: enriched,
+         });
+         this.emitSessionUpdate(track.clientSessionId, {
+            sessionUpdate: 'current_mode_update',
+            currentModeId: track.yoloMode ? YOLO_MODE_ID : track.currentModeValue,
+         });
+
+         return track.yoloMode
+            ? `**YOLO mode enabled** — auto-approving all tool permission requests (backing mode: \`${track.currentModeValue}\`).`
+            : `**YOLO mode disabled** — restored mode \`${track.currentModeValue}\`.`;
+      }
       if (cmd === 'login') {
          const sub = arg.trim().toLowerCase();
          if (sub === 'status' || sub === '--status') {
@@ -1870,7 +2170,8 @@ export class AgyAcpProxy {
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
-            orch
+            orch,
+            track.yoloMode
          );
          this.emitSessionUpdate(track.clientSessionId, {
             sessionUpdate: 'config_option_update',
@@ -1901,7 +2202,8 @@ export class AgyAcpProxy {
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
-            orch
+            orch,
+            track.yoloMode
          );
          this.emitSessionUpdate(track.clientSessionId, {
             sessionUpdate: 'config_option_update',
@@ -1939,7 +2241,8 @@ export class AgyAcpProxy {
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
-            orch
+            orch,
+            track.yoloMode
          );
          this.emitSessionUpdate(track.clientSessionId, {
             sessionUpdate: 'config_option_update',
@@ -2009,11 +2312,49 @@ export class AgyAcpProxy {
                   ? (update.configOptions as AcpConfigOption[])
                   : [];
                this.updateTrackConfig(track, rawOpts);
+               if (track.yoloMode && track.currentModeValue.toLowerCase() === 'plan') {
+                  track.yoloMode = false;
+               }
                const orch = this.readOrchestratorConfigSafe();
                this.emitSessionUpdate(clientSid, {
                   sessionUpdate: 'config_option_update',
-                  configOptions: buildEnrichedConfigOptions(rawOpts, track.legacyModels, orch),
+                  configOptions: buildEnrichedConfigOptions(
+                     rawOpts,
+                     track.legacyModels,
+                     orch,
+                     track.yoloMode
+                  ),
                });
+               return;
+            }
+
+            if (track && update.sessionUpdate === 'current_mode_update') {
+               const nextMode = String(update.currentModeId ?? '');
+               if (nextMode) {
+                  track.currentModeValue = nextMode;
+                  if (track.legacyModes) {
+                     track.legacyModes = { ...track.legacyModes, currentModeId: nextMode };
+                  }
+               }
+               if (track.yoloMode) {
+                  if (nextMode.toLowerCase() === 'plan') {
+                     track.yoloMode = false;
+                     this.emitSessionUpdate(clientSid, {
+                        ...update,
+                        currentModeId: nextMode,
+                     });
+                  } else {
+                     this.emitSessionUpdate(clientSid, {
+                        ...update,
+                        currentModeId: YOLO_MODE_ID,
+                     });
+                  }
+                  return;
+               }
+               if (nextMode && !isYoloModeId(nextMode) && nextMode.toLowerCase() !== 'plan') {
+                  track.lastNonYoloModeValue = nextMode;
+               }
+               this.emitSessionUpdate(clientSid, update);
                return;
             }
 
@@ -2084,16 +2425,21 @@ export class AgyAcpProxy {
 
       // Incoming request from agy acp to client (e.g. session/request_permission, fs/*)
       if ('method' in msg && 'id' in msg) {
-         if (this.skipPermissions && msg.method === 'session/request_permission') {
-            const opts = Array.isArray(msg.params?.options) ? msg.params.options : [];
-            const chosen = selectAutoApproveOption(opts);
-            if (chosen) {
-               this.sendToUpstream({
-                  jsonrpc: '2.0',
-                  id: msg.id,
-                  result: { outcome: { outcome: 'selected', optionId: chosen.optionId } },
-               });
-               return;
+         if (msg.method === 'session/request_permission') {
+            const upstreamSid = String(msg.params?.sessionId ?? '');
+            const clientSid = upstreamSid ? this.mapUpstreamToClientSessionId(upstreamSid) : '';
+            const track = clientSid ? this.sessionsByClient.get(clientSid) : undefined;
+            if (this.skipPermissions || track?.yoloMode) {
+               const opts = Array.isArray(msg.params?.options) ? msg.params.options : [];
+               const chosen = pickAutoApproveOption(opts);
+               if (chosen) {
+                  this.sendToUpstream({
+                     jsonrpc: '2.0',
+                     id: msg.id,
+                     result: { outcome: { outcome: 'selected', optionId: chosen.optionId } },
+                  });
+                  return;
+               }
             }
          }
          if (msg.params?.sessionId) {

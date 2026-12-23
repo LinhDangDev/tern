@@ -87,10 +87,16 @@ export const BUILTIN_COMMANDS: Array<{
    },
    {
       name: 'mode',
-      detail: 'Switch execution mode (Default / Accept edits / Auto / Plan)',
+      detail: 'Switch execution mode (Default / Accept edits / Auto / Plan / YOLO)',
       icon: 'sliders',
       instant: true,
       shortcut: ['alt', 'm'],
+   },
+   {
+      name: 'yolo',
+      detail: 'Toggle YOLO mode (auto-approve all tool permissions)',
+      icon: 'bolt',
+      instant: true,
    },
    {
       name: 'effort',
@@ -358,6 +364,18 @@ export const COMMAND_FLAGS: Record<string, CommandFlagDef[]> = {
       { flag: '7d', detail: 'Last 7 days telemetry' },
       { flag: '30d', detail: 'Last 30 days telemetry', recommended: true },
       { flag: 'all', detail: 'All-time recorded turns' },
+   ],
+   mode: [
+      { flag: 'default', detail: 'Ask before running tools or editing files' },
+      { flag: 'accept-edits', detail: 'Auto-approve file edits, confirm commands' },
+      { flag: 'auto', detail: 'Antigravity native auto execution mode' },
+      { flag: 'plan', detail: 'Read-only planning mode' },
+      { flag: 'yolo', detail: 'Auto-approve all tool permission requests', recommended: true },
+   ],
+   yolo: [
+      { flag: 'on', detail: 'Enable YOLO mode (auto-approve all permissions)' },
+      { flag: 'off', detail: 'Disable YOLO mode and restore previous mode' },
+      { flag: 'status', detail: 'Show current YOLO mode status' },
    ],
 };
 

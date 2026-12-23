@@ -1,7 +1,18 @@
-import { StringDecoder } from 'node:string_decoder';
-import { blobId, encodeMessage } from '../../../../typescript/src/wire.ts';
-import { diffChildren } from './differ.ts';
-import { PtyInputParser } from './parser.ts';
+import {
+   blobId,
+   connect,
+   Node,
+   type ConnectOptions,
+   type JsonObject,
+   type Key,
+   type Op,
+   type Renderable,
+   type Session,
+   type Surface,
+   type TermInput,
+   type TermOutput,
+   type TspEvent as SdkTspEvent,
+} from '../../../../typescript/src/index.ts';
 import type {
    KeyEvent,
    SurfaceOpenOptions,
@@ -15,11 +26,15 @@ import type {
 
 const ESC = '\x1b';
 const ST = '\x1b\\';
-const DA1_QUERY = '\x1b[c';
-const KITTY_PUSH = '\x1b[>1u';
-const KITTY_POP = '\x1b[<u';
-const BRACKETED_PASTE_ON = '\x1b[?2004h';
-const BRACKETED_PASTE_OFF = '\x1b[?2004l';
+
+/** Runtime overrides for tests and hosts embedding the client. */
+export interface TspClientRuntimeOptions extends TspClientOptions {
+   input?: TermInput;
+   output?: TermOutput;
+   env?: ConnectOptions['env'];
+   timeoutMs?: number;
+   exitHooks?: boolean;
+}
 
 export interface TspClientCallbacks {
    onKey: (key: KeyEvent) => void;
@@ -30,65 +45,76 @@ export interface TspClientCallbacks {
    onNoTsp?: () => void;
 }
 
+/** Converts the example's wire-shaped node into an SDK node, keeping explicit ids. */
+function toSdkNode(node: TspNode, parentId?: string): Node {
+   const props: Record<string, unknown> = { ...node.p };
+   if (parentId !== undefined && node.id.startsWith(`${parentId}.`)) {
+      props['key'] = node.id.slice(parentId.length + 1);
+   }
+   const children = (node.c ?? []).map(child => toSdkNode(child, node.id));
+   return new Node(node.k, props as JsonObject, children);
+}
+
+function toRenderable(regions: SurfaceRegions): Renderable {
+   const view: { main?: Node; dock?: Node; layer?: Node } = {};
+   if (regions.main) view.main = toSdkNode(regions.main);
+   if (regions.dock) view.dock = toSdkNode(regions.dock);
+   if (regions.layer) view.layer = toSdkNode(regions.layer);
+   return view;
+}
+
+/**
+ * Thin adapter over `@stencil-hq/tern`'s `Session`, `Surface`, `InputParser`,
+ * `KeyDecoder`, `View`/`Tree` and wire encoder. All TSP hello/open framing,
+ * key decoding, view diffing, flow control and teardown live in the SDK.
+ */
 export class TspClient {
-   private parser = new PtyInputParser();
-   private surfaceId: string;
-   private seq = 0;
-   /** Highest frame sequence Tern acknowledged; credits return for every frame up to it. */
-   private ackedSeq = 0;
-   private chunkSeq = 0;
-   private maxApc = 65536;
-   private maxCredits = 2;
-   private stdinDecoder = new StringDecoder('utf8');
-   private cols = process.stdout.columns || 120;
-   private dark = true;
-   private hour12 = false;
-   private supportedFeatures = new Set<string>();
-   private supportedKinds = new Set<string>();
-   private checkoutShown = false;
-   private helloReceived = false;
-   private surfaceOpen = false;
+   private session: Session | null = null;
+   private surface: Surface | null = null;
+   private connecting = false;
    private closed = false;
-   private rawModeEnabled = false;
-   private escTimer: ReturnType<typeof setTimeout> | null = null;
-   private helloTimer: ReturnType<typeof setTimeout> | null = null;
-   private prevRoots: TspNode[] = [];
-   private pendingRender: SurfaceRegions | null = null;
-   private pendingOps: TspOp[] = [];
-   private pendingBlobs: Array<{ mime: string; b64: string }> = [];
-   private pendingStylesheets = new Map<string, string | null>();
+   private checkoutShown = false;
+   private surfaceId: string;
+   private pendingOpen: SurfaceOpenOptions | null = null;
+   private queue: Array<(session: Session, surface: Surface) => void> = [];
    private callbacks: TspClientCallbacks;
+   private options: TspClientRuntimeOptions;
+   private output: TermOutput;
    private appName: string;
    private appVer: string;
-   private onDataBound: (chunk: Buffer) => void;
 
-   constructor(surfaceId: string, callbacks: TspClientCallbacks, options: TspClientOptions = {}) {
+   constructor(
+      surfaceId: string,
+      callbacks: TspClientCallbacks,
+      options: TspClientRuntimeOptions = {}
+   ) {
       this.surfaceId = surfaceId;
       this.callbacks = callbacks;
+      this.options = options;
+      this.output = options.output ?? process.stdout;
       this.appName = options.app ?? 'agy';
       this.appVer = options.ver ?? '0.1.0';
-      this.onDataBound = (chunk: Buffer) => this.handleStdin(this.stdinDecoder.write(chunk));
    }
 
    getCols(): number {
-      return this.cols;
+      return this.session?.caps.cols ?? this.output.columns ?? 120;
    }
 
    isDark(): boolean {
-      return this.dark;
+      return this.session?.caps.dark ?? true;
    }
 
    isHour12(): boolean {
-      return this.hour12;
+      return this.session?.caps.hour12 ?? false;
    }
 
    hasFeature(name: string): boolean {
-      return this.supportedFeatures.has(name);
+      return this.session?.caps.features.includes(name) ?? false;
    }
 
    hasKind(kind: string): boolean {
-      if (!this.helloReceived) return true;
-      return this.supportedKinds.has(kind);
+      if (!this.session) return true;
+      return this.session.caps.kinds.includes(kind);
    }
 
    isCheckoutShown(): boolean {
@@ -96,111 +122,147 @@ export class TspClient {
    }
 
    isActive(): boolean {
-      return this.surfaceOpen && !this.closed;
+      return Boolean(
+         this.session &&
+         this.surface &&
+         !this.surface.closed &&
+         !this.session.closed &&
+         !this.closed
+      );
    }
 
    /**
-    * Starts raw TTY mode, performs TSP hello handshake, and opens the surface.
-    * Uses optimistic start when `TERM_PROGRAM=tern` (same as `omp`) to eliminate first-paint latency.
+    * Connects to Tern through the SDK session (hello handshake, raw mode,
+    * terminal capabilities) and opens the TSP surface. Queued renders, blobs
+    * and stylesheets are replayed in order once the session is ready.
     */
    start(openOpts: SurfaceOpenOptions, initialRegions?: SurfaceRegions): void {
-      if (process.env.TERN_TSP === '0' || !process.stdin.isTTY || !process.stdout.isTTY) {
+      if (this.closed || this.connecting || this.session) return;
+      const env = this.options.env ?? process.env;
+      const input = this.options.input ?? (process.stdin as unknown as TermInput);
+      const output = this.options.output ?? (process.stdout as unknown as TermOutput);
+      this.output = output;
+
+      if (env['TERN_TSP'] === '0' || !input.isTTY || !output.isTTY) {
          this.callbacks.onNoTsp?.();
          return;
       }
 
-      // Enter raw mode before writing hello so replies are never echoed
-      process.stdin.setRawMode(true);
-      process.stdin.resume();
-      this.rawModeEnabled = true;
-      process.stdin.on('data', this.onDataBound);
+      this.pendingOpen = openOpts;
+      if (initialRegions) this.render(initialRegions);
+      this.connecting = true;
+      void this.openSession(input, output, env);
+   }
 
-      // Enable kitty keyboard protocol + bracketed paste
-      this.writeRaw(KITTY_PUSH + BRACKETED_PASTE_ON);
-
-      // Send hello + DA1 sentinel
-      this.sendMessage('q', {
-         q: 'hello',
-         v: [1],
-         app: this.appName,
-         ver: this.appVer,
-         features: ['edit', 'undo', 'send'],
-      });
-      this.writeRaw(DA1_QUERY);
-
-      const optimistic = process.env.TERM_PROGRAM?.toLowerCase() === 'tern' && !process.env.TMUX;
-
-      if (optimistic) {
-         this.openSurface(openOpts);
-         if (initialRegions) this.render(initialRegions);
-      } else {
-         // Wait for hello reply before opening surface
-         this.pendingOpen = { openOpts, initialRegions };
-      }
-
-      this.helloTimer = setTimeout(() => {
-         if (!this.helloReceived && !this.closed) {
-            if (this.surfaceOpen) {
-               this.sendMessage('x', { id: this.surfaceId, keep: false });
-               this.surfaceOpen = false;
-            }
+   private async openSession(
+      input: TermInput,
+      output: TermOutput,
+      env: ConnectOptions['env']
+   ): Promise<void> {
+      let session: Session | null;
+      try {
+         session = await connect({
+            app: this.appName,
+            version: this.appVer,
+            features: ['edit', 'undo', 'send'] as const,
+            input,
+            output,
+            env,
+            ...(this.options.timeoutMs !== undefined ? { timeout: this.options.timeoutMs } : {}),
+            ...(this.options.exitHooks !== undefined ? { exitHooks: this.options.exitHooks } : {}),
+         });
+      } catch (err) {
+         this.connecting = false;
+         if (!this.closed) {
+            this.callbacks.onError?.({
+               ev: 'error',
+               msg: err instanceof Error ? err.message : String(err),
+            });
             this.callbacks.onNoTsp?.();
          }
-      }, 1200);
-   }
+         return;
+      }
 
-   private pendingOpen: {
-      openOpts: SurfaceOpenOptions;
-      initialRegions?: SurfaceRegions;
-   } | null = null;
+      this.connecting = false;
+      if (this.closed) {
+         if (session) void session.close().catch(() => {});
+         return;
+      }
+      if (!session) {
+         this.callbacks.onNoTsp?.();
+         return;
+      }
 
-   private openSurface(opts: SurfaceOpenOptions): void {
-      if (this.surfaceOpen) return;
-      this.surfaceOpen = true;
-      this.sendMessage('o', {
-         id: opts.id,
-         mode: opts.mode ?? 'inline',
-         title: opts.title ?? 'Antigravity',
-         role: opts.role ?? 'omp.session',
-         ...(opts.chat !== undefined ? { chat: opts.chat } : {}),
-         ...(opts.font ? { font: opts.font } : {}),
-         ...(opts.closable !== undefined ? { closable: opts.closable } : {}),
+      this.session = session;
+      const open = this.pendingOpen;
+      this.pendingOpen = null;
+      if (open) this.openSurface(session, open);
+
+      const queued = this.queue.splice(0);
+      const surface = this.surface;
+      if (surface) {
+         for (const fn of queued) {
+            if (this.closed) break;
+            try {
+               fn(session, surface);
+            } catch (err) {
+               this.callbacks.onError?.({
+                  ev: 'error',
+                  msg: err instanceof Error ? err.message : String(err),
+               });
+            }
+         }
+      }
+
+      const caps = session.caps;
+      this.callbacks.onHello?.({
+         r: 'hello',
+         v: 1,
+         term: caps.term,
+         ver: caps.ver,
+         kinds: [...caps.kinds],
+         features: [...caps.features],
+         apc: caps.apc,
+         credits: caps.credits,
+         cols: caps.cols,
+         cell: { w: caps.cell.w, h: caps.cell.h },
+         dark: caps.dark,
+         hour12: caps.hour12,
       });
-      if (this.pendingBlobs.length > 0) {
-         const queued = this.pendingBlobs;
-         this.pendingBlobs = [];
-         for (const blob of queued) {
-            this.writeBlobFrames(blob.mime, blob.b64);
-         }
-      }
-      if (this.pendingStylesheets.size > 0) {
-         const sheets = [...this.pendingStylesheets.entries()];
-         this.pendingStylesheets.clear();
-         for (const [name, css] of sheets) {
-            this.sendStylesheetMessage(name, css);
-         }
-      }
+      void this.readLoop(session);
    }
 
-   /**
-    * Installs, replaces, or removes a surface-scoped CSS stylesheet (`s` verb).
-    */
+   private openSurface(session: Session, opts: SurfaceOpenOptions): void {
+      const id = opts.id || this.surfaceId;
+      this.surfaceId = id;
+      this.surface = session.open({
+         id,
+         mode: opts.mode ?? 'inline',
+         ...(opts.title !== undefined ? { title: opts.title } : {}),
+         ...(opts.role !== undefined ? { role: opts.role } : {}),
+         ...(opts.chat !== undefined ? { chat: opts.chat } : {}),
+         ...(opts.font !== undefined ? { font: opts.font } : {}),
+         ...(opts.closable !== undefined ? { closable: opts.closable } : {}),
+         ...(opts.listen !== undefined ? { listen: opts.listen } : {}),
+         ...(opts.adopt !== undefined ? { adopt: opts.adopt } : {}),
+      });
+   }
+
+   private runOrQueue(fn: (session: Session, surface: Surface) => void): void {
+      if (this.closed) return;
+      if (this.session && this.surface) {
+         fn(this.session, this.surface);
+         return;
+      }
+      this.queue.push(fn);
+   }
+
+   /** Installs, replaces, or removes a surface-scoped CSS stylesheet (`s` verb). */
    sendStylesheet(name: string, css: string | null): void {
       const cleanName = sanitizeStylesheetName(name);
       if (!cleanName || this.closed) return;
-      if (!this.surfaceOpen && this.pendingOpen) {
-         this.pendingStylesheets.set(cleanName, css);
-         return;
-      }
-      this.sendStylesheetMessage(cleanName, css);
-   }
-
-   private sendStylesheetMessage(name: string, css: string | null): void {
-      this.sendMessage('s', {
-         sf: this.surfaceId,
-         name,
-         css: css && css.length > 0 ? css : null,
-      });
+      const cleanCss = css && css.length > 0 ? css : null;
+      this.runOrQueue((_session, surface) => surface.stylesheet(cleanName, cleanCss));
    }
 
    /**
@@ -209,29 +271,13 @@ export class TspClient {
     */
    sendBlob(mime: string, data: Buffer | Uint8Array | string): string {
       const bytes =
-         typeof data === 'string'
-            ? Buffer.from(data, 'utf8')
-            : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+         typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
       const id = blobId(bytes);
       if (this.closed) return id;
-      const b64 = bytes.toString('base64');
-      if (!this.surfaceOpen && this.pendingOpen) {
-         this.pendingBlobs.push({ mime, b64 });
-         return id;
-      }
-      this.writeBlobFrames(mime, b64);
-      return id;
-   }
-
-   private writeBlobFrames(mime: string, b64: string): void {
-      // SDK wire encoder chunks on UTF-8 boundaries and never starts a chunk with a
-      // parameter-shaped segment (`key=value;`), matching Tern's `tsp_chunks`.
-      const bytes = encodeMessage('b', b64, {
-         params: mime ? [['mime', mime]] : [],
-         limit: this.maxApc,
-         chunk: () => `b${(++this.chunkSeq).toString(36)}`,
+      this.runOrQueue(session => {
+         session.blob(bytes, mime);
       });
-      this.writeRaw(new TextDecoder().decode(bytes));
+      return id;
    }
 
    /**
@@ -260,9 +306,7 @@ export class TspClient {
       this.writeRaw(`${ESC}]7501;${parts.join(':')}${ST}`);
    }
 
-   /**
-    * Copies text to the system clipboard via OSC 52.
-    */
+   /** Copies text to the system clipboard via OSC 52. */
    copyToClipboard(text: string): void {
       if (this.closed) return;
       const b64 = Buffer.from(text, 'utf8').toString('base64');
@@ -271,236 +315,104 @@ export class TspClient {
 
    setTitle(title: string): void {
       if (this.closed) return;
-      // Standard OSC 0 sets pane title cleanly alongside TSP
       this.writeRaw(`${ESC}]0;${title.replace(/\p{Cc}/gu, '')}${ST}`);
    }
 
-   /** Frames sent but not yet covered by Tern's latest ack. */
-   private inFlight(): number {
-      return this.seq - this.ackedSeq;
-   }
-
    render(regions: SurfaceRegions, extraOps?: TspOp[]): void {
-      if (this.closed || !this.surfaceOpen) {
-         if (this.pendingOpen) this.pendingOpen.initialRegions = regions;
-         return;
-      }
-
-      if (extraOps && extraOps.length > 0) {
-         this.pendingOps.push(...extraOps);
-      }
-
-      if (this.inFlight() >= this.maxCredits) {
-         // Fold renders while waiting for ack credits
-         this.pendingRender = regions;
-         return;
-      }
-
-      this.flushRender(regions);
+      if (this.closed) return;
+      const view = toRenderable(regions);
+      this.runOrQueue((_session, surface) => {
+         surface.render(view);
+         if (extraOps && extraOps.length > 0) {
+            surface.send(extraOps as unknown as Op[]);
+         }
+      });
    }
 
    sendOps(ops: TspOp[]): void {
-      if (this.closed || !this.surfaceOpen || ops.length === 0) return;
-      if (this.inFlight() >= this.maxCredits) {
-         this.pendingOps.push(...ops);
-         return;
-      }
-      this.sendFrame(ops);
+      if (this.closed || ops.length === 0) return;
+      this.runOrQueue((_session, surface) => surface.send(ops as unknown as Op[]));
    }
 
    focus(nodeId: string | null): void {
-      this.sendOps([['focus', nodeId]]);
+      this.runOrQueue((_session, surface) => surface.focus(nodeId));
    }
 
    reveal(nodeId: string, align: 'start' | 'end' | 'nearest' = 'nearest'): void {
-      this.sendOps([['reveal', nodeId, align]]);
+      this.runOrQueue((_session, surface) => surface.reveal(nodeId, align));
    }
 
    close(keep = false): void {
       if (this.closed) return;
       this.closed = true;
+      this.connecting = false;
+      this.queue = [];
 
-      if (this.helloTimer) clearTimeout(this.helloTimer);
-      if (this.escTimer) clearTimeout(this.escTimer);
-
-      if (this.surfaceOpen) {
-         this.sendMessage('x', { id: this.surfaceId, keep });
-         this.surfaceOpen = false;
-      }
-
-      this.writeRaw(BRACKETED_PASTE_OFF + KITTY_POP);
-
-      process.stdin.off('data', this.onDataBound);
-      if (this.rawModeEnabled && process.stdin.isTTY) {
+      const surface = this.surface;
+      this.surface = null;
+      if (surface) {
          try {
-            process.stdin.setRawMode(false);
+            void surface.close({ keep }).catch(() => {});
          } catch {
-            // ignore during shutdown
+            // ignore teardown errors
          }
-         process.stdin.pause();
-         this.rawModeEnabled = false;
       }
-   }
 
-   private flushRender(regions: SurfaceRegions): void {
-      const nextRoots: TspNode[] = [];
-      if (regions.main) nextRoots.push({ ...regions.main, id: 'main' });
-      if (regions.dock) nextRoots.push({ ...regions.dock, id: 'dock' });
-      if (regions.layer) nextRoots.push({ ...regions.layer, id: 'layer' });
-
-      const ops = diffChildren(this.surfaceId, this.prevRoots, nextRoots);
-      if (this.pendingOps.length > 0) {
-         ops.push(...this.pendingOps);
-         this.pendingOps = [];
-      }
-      this.prevRoots = nextRoots;
-
-      if (ops.length > 0) {
-         this.sendFrame(ops);
-      }
-   }
-
-   private sendFrame(ops: TspOp[]): void {
-      this.seq += 1;
-      this.sendMessage('f', {
-         sf: this.surfaceId,
-         s: this.seq,
-         ops,
-      });
-   }
-
-   private sendMessage(verb: string, payload: Record<string, unknown>): void {
-      // Use the SDK wire encoder so chunking never splits a UTF-8 character and
-      // never leaves a chunk leading with `key=value;` (Tern would read it as a
-      // parameter and drop it from the body).
-      const bytes = encodeMessage(verb, JSON.stringify(payload), {
-         limit: this.maxApc,
-         chunk: () => `k${(++this.chunkSeq).toString(36)}`,
-      });
-      this.writeRaw(new TextDecoder().decode(bytes));
+      const session = this.session;
+      this.session = null;
+      if (session) void session.close().catch(() => {});
    }
 
    private writeRaw(data: string): void {
       try {
-         process.stdout.write(data);
+         this.output.write(data);
       } catch {
          // ignore EPIPE during teardown
       }
    }
 
-   private handleStdin(chunk: string): void {
-      if (this.escTimer) {
-         clearTimeout(this.escTimer);
-         this.escTimer = null;
-      }
-
-      const items = this.parser.feed(chunk);
-      for (const item of items) {
-         this.dispatch(item);
-      }
-
-      if (this.parser.hasPendingEscape()) {
-         this.escTimer = setTimeout(() => {
-            this.escTimer = null;
-            for (const item of this.parser.flushPendingEscape()) {
-               this.dispatch(item);
-            }
-         }, 35);
+   private async readLoop(session: Session): Promise<void> {
+      try {
+         for await (const input of session) {
+            if (this.closed) return;
+            if (input.type === 'key') this.handleSdkKey(input.key);
+            else this.handleSdkEvent(input.event);
+         }
+      } catch (err) {
+         if (!this.closed) {
+            this.callbacks.onError?.({
+               ev: 'error',
+               msg: err instanceof Error ? err.message : String(err),
+            });
+         }
       }
    }
 
-   private dispatch(item: ReturnType<PtyInputParser['feed']>[number]): void {
-      if (this.closed) return;
-
-      if (item.type === 'tsp-reply') {
-         const reply = item.payload as TspHelloReply;
-         if (reply.r === 'hello') {
-            this.helloReceived = true;
-            if (this.helloTimer) {
-               clearTimeout(this.helloTimer);
-               this.helloTimer = null;
-            }
-            if (typeof reply.apc === 'number' && reply.apc >= 4096) this.maxApc = reply.apc;
-            if (typeof reply.credits === 'number' && reply.credits >= 1)
-               this.maxCredits = reply.credits;
-            if (typeof reply.cols === 'number') this.cols = reply.cols;
-            if (typeof reply.dark === 'boolean') this.dark = reply.dark;
-            if (typeof reply.hour12 === 'boolean') this.hour12 = reply.hour12;
-            if (Array.isArray(reply.features)) {
-               this.supportedFeatures = new Set(reply.features);
-            }
-            if (Array.isArray(reply.kinds)) {
-               this.supportedKinds = new Set(reply.kinds);
-            }
-            if (this.pendingOpen) {
-               const { openOpts, initialRegions } = this.pendingOpen;
-               this.pendingOpen = null;
-               this.openSurface(openOpts);
-               if (initialRegions) this.render(initialRegions);
-            }
-            this.callbacks.onHello?.(reply);
-         }
+   private handleSdkKey(key: Key): void {
+      if (key.name === 'paste') {
+         this.callbacks.onPaste(key.text ?? '');
          return;
       }
+      const name =
+         key.name === 'page_up' ? 'pageup' : key.name === 'page_down' ? 'pagedown' : key.name;
+      const event: KeyEvent = {
+         name,
+         ctrl: key.ctrl,
+         alt: key.alt,
+         shift: key.shift,
+         meta: key.meta,
+      };
+      if (key.text !== undefined) event.text = key.text;
+      this.callbacks.onKey(event);
+   }
 
-      if (item.type === 'da1') {
-         if (!this.helloReceived) {
-            if (this.helloTimer) {
-               clearTimeout(this.helloTimer);
-               this.helloTimer = null;
-            }
-            if (this.surfaceOpen) {
-               this.sendMessage('x', { id: this.surfaceId, keep: false });
-               this.surfaceOpen = false;
-            }
-            this.callbacks.onNoTsp?.();
-         }
-         return;
+   private handleSdkEvent(event: SdkTspEvent): void {
+      const raw = event.raw as unknown as TspEvent;
+      if (raw.ev === 'checkout' && typeof raw.shown === 'boolean') {
+         this.checkoutShown = raw.shown;
       }
-
-      if (item.type === 'tsp-event') {
-         const ev = item.payload;
-         if (ev.ev === 'ack') {
-            // Tern coalesces acks to the highest drawn sequence, so one ack can
-            // cover several frames: credit every frame up to `s`.
-            const acked = typeof ev.s === 'number' ? Math.min(ev.s, this.seq) : this.seq;
-            if (acked > this.ackedSeq) this.ackedSeq = acked;
-            if (this.inFlight() < this.maxCredits) {
-               if (this.pendingRender) {
-                  const next = this.pendingRender;
-                  this.pendingRender = null;
-                  this.flushRender(next);
-               } else if (this.pendingOps.length > 0) {
-                  const ops = this.pendingOps;
-                  this.pendingOps = [];
-                  this.sendFrame(ops);
-               }
-            }
-            return;
-         }
-         if (ev.ev === 'resize' && typeof ev.cols === 'number') {
-            this.cols = ev.cols;
-         } else if (ev.ev === 'theme' && typeof ev.dark === 'boolean') {
-            this.dark = ev.dark;
-         } else if (ev.ev === 'features' && Array.isArray(ev.features)) {
-            this.supportedFeatures = new Set(ev.features);
-         } else if (ev.ev === 'checkout' && typeof ev.shown === 'boolean') {
-            this.checkoutShown = ev.shown;
-         } else if (ev.ev === 'error') {
-            this.callbacks.onError?.(ev);
-         }
-         this.callbacks.onEvent(ev);
-         return;
-      }
-
-      if (item.type === 'paste') {
-         this.callbacks.onPaste(item.text);
-         return;
-      }
-
-      if (item.type === 'key') {
-         this.callbacks.onKey(item.key);
-      }
+      if (raw.ev === 'error') this.callbacks.onError?.(raw);
+      this.callbacks.onEvent(raw);
    }
 }
 
