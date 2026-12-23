@@ -186,6 +186,8 @@ fn every_message_round_trips_through_a_frame() {
 		Request::Theme(Box::default()),
 		Request::Focus,
 		Request::CloseWindow,
+		Request::FollowViewers,
+		Request::Viewed,
 		Request::Stop,
 		Request::Upgrade {
 			id:       4,
@@ -226,6 +228,7 @@ fn every_message_round_trips_through_a_frame() {
 			hour12:        false,
 			fold_lines:    None,
 			no_tray:       true,
+			keep_commands: false,
 		},
 		Request::Surfaces {
 			enabled:       false,
@@ -236,6 +239,7 @@ fn every_message_round_trips_through_a_frame() {
 			hour12:        true,
 			fold_lines:    NonZeroU32::new(5_000),
 			no_tray:       false,
+			keep_commands: true,
 		},
 		Request::SetKeepOpen { pane: 7, on: true },
 		Request::SetKeepOpen { pane: 7, on: false },
@@ -554,6 +558,10 @@ fn every_message_round_trips_through_a_frame() {
 		},
 		Reply::Recorded { pane: 4, cast: Bytes::from_static(b"\x1f\x8b"), error: None },
 		Reply::Recorded { pane: 4, cast: Bytes::new(), error: Some(String::from("no such pane")) },
+		Reply::Viewers(Viewers {
+			keeping: vec![String::new(), String::from("can@laptop")],
+			losing:  vec![String::from("phone")],
+		}),
 		Reply::LiveCall { pane: 4, call: String::from("c"), ask: LiveAsk::Offer },
 		Reply::LiveCall {
 			pane: 4,
@@ -667,6 +675,7 @@ fn every_message_round_trips_through_a_frame() {
 			replayed:   false,
 			gone:       false,
 			generation: 1 << 45,
+			child_pid:  Some(12345),
 		},
 		Reply::Synced {
 			pane:       9,
@@ -675,6 +684,7 @@ fn every_message_round_trips_through_a_frame() {
 			replayed:   true,
 			gone:       true,
 			generation: 0,
+			child_pid:  None,
 		},
 		Reply::Blob {
 			pane:  2,
@@ -787,6 +797,7 @@ fn every_message_round_trips_through_a_frame() {
 					hibernated:       true,
 					keep_awake:       true,
 					can_sleep:        true,
+					settled:          true,
 				}],
 				clients:  vec![
 					ClientInfo {
@@ -1649,7 +1660,11 @@ fn hibernation_messages_round_trip_and_ride_their_streams() {
 	};
 	assert_eq!(search.route(), None);
 	assert_eq!(Reply::decode(Bytes::from(search.encode())), Ok(search));
-	for event in [Event::PaneHibernated { pane: 3 }, Event::PaneWoke { pane: 3 }] {
+	for event in
+		[Event::PaneHibernated { pane: 3 }, Event::PaneWoke { pane: 3 }, Event::StatusChanged {
+			pane:  3,
+			state: AttentionState::Failed,
+		}] {
 		assert!(Events::ALL.contains(event.kind()));
 		let reply = Reply::Event(event);
 		assert_eq!(Reply::decode(Bytes::from(reply.encode())), Ok(reply));
