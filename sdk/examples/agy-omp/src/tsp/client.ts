@@ -376,7 +376,8 @@ export class TspClient {
          for await (const input of session) {
             if (this.closed) return;
             if (input.type === 'key') this.handleSdkKey(input.key);
-            else this.handleSdkEvent(input.event);
+            else if (input.type === 'event') this.handleSdkEvent(input.event);
+            // OSC 5522 clipboard replies are not paste input; this client does not request them.
          }
       } catch (err) {
          if (!this.closed) {
