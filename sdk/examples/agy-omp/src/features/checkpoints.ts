@@ -6,6 +6,8 @@ export interface CheckpointEntry {
    id: string;
    seq: number;
    treeHash: string;
+   /** Tree of the staged index at snapshot time (absent when there was no index). */
+   indexTreeHash?: string;
    label: string;
    at: number;
    dirtyFiles: number;
@@ -76,10 +78,19 @@ export class CheckpointManager {
          tmpdir(),
          `agy-omp-idx-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       );
+      const origIndex = `${tmpIndex}.orig`;
 
       try {
+         let indexTreeHash: string | undefined;
          if (existsSync(realIndex)) {
             copyFileSync(realIndex, tmpIndex);
+            copyFileSync(realIndex, origIndex);
+            const idxTreeRes = runGit(repoRoot, ['write-tree'], {
+               GIT_INDEX_FILE: origIndex,
+            });
+            if (idxTreeRes.ok && idxTreeRes.stdout) {
+               indexTreeHash = idxTreeRes.stdout.trim();
+            }
          }
 
          const env = { GIT_INDEX_FILE: tmpIndex };
@@ -101,6 +112,7 @@ export class CheckpointManager {
             id: `cp-${seq}`,
             seq,
             treeHash,
+            ...(indexTreeHash ? { indexTreeHash } : {}),
             label: label.replace(/\s+/g, ' ').trim().slice(0, 72) || `Turn #${seq}`,
             at: Date.now(),
             dirtyFiles,
@@ -112,10 +124,12 @@ export class CheckpointManager {
          }
          return entry;
       } finally {
-         try {
-            if (existsSync(tmpIndex)) rmSync(tmpIndex, { force: true });
-         } catch {
-            // ignore temp cleanup errors
+         for (const tmp of [tmpIndex, origIndex]) {
+            try {
+               if (existsSync(tmp)) rmSync(tmp, { force: true });
+            } catch {
+               // ignore temp cleanup errors
+            }
          }
       }
    }
@@ -170,6 +184,16 @@ export class CheckpointManager {
             ok: false,
             message: `git read-tree failed: ${restore.stderr || 'unknown error'}`,
          };
+      }
+      if (target.indexTreeHash) {
+         // Restore the index to the snapshot's staged state without touching worktree files.
+         const restoreIndex = runGit(repoRoot, ['read-tree', '--reset', target.indexTreeHash]);
+         if (!restoreIndex.ok) {
+            return {
+               ok: false,
+               message: `git read-tree (index) failed: ${restoreIndex.stderr || 'unknown error'}`,
+            };
+         }
       }
 
       return {

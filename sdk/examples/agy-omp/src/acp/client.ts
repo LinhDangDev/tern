@@ -34,6 +34,27 @@ interface PendingRpc {
    reject: (err: Error) => void;
 }
 
+type PermissionOutcome = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
+
+interface QueuedPermissionRequest {
+   id: JsonRpcId;
+   params: AcpRequestPermissionParams;
+}
+
+export function buildAcpWorkerArgs(
+   baseArgs: string[],
+   opts: Pick<AcpClientOptions, 'sandbox' | 'skipPermissions' | 'agent' | 'addDirs'>
+): string[] {
+   const fullArgs = [...baseArgs];
+   if (opts.sandbox) fullArgs.push('--sandbox');
+   if (opts.skipPermissions) fullArgs.push('--dangerously-skip-permissions');
+   if (opts.agent) fullArgs.push('--agent', opts.agent);
+   if (opts.addDirs) {
+      for (const d of opts.addDirs) fullArgs.push('--add-dir', d);
+   }
+   return fullArgs;
+}
+
 export class AcpClient {
    private proc: ReturnType<typeof Bun.spawn> | null = null;
    private nextId = 0;
@@ -41,6 +62,8 @@ export class AcpClient {
    private opts: AcpClientOptions;
    private initResult: AcpInitializeResult | null = null;
    private closed = false;
+   private permissionQueue: QueuedPermissionRequest[] = [];
+   private activePermission: QueuedPermissionRequest | null = null;
 
    constructor(opts: AcpClientOptions) {
       this.opts = opts;
@@ -50,18 +73,21 @@ export class AcpClient {
       return this.initResult;
    }
 
+   setSkipPermissions(enabled: boolean): void {
+      this.opts = { ...this.opts, skipPermissions: enabled };
+   }
+
+   getSkipPermissions(): boolean {
+      return Boolean(this.opts.skipPermissions);
+   }
+
    async start(): Promise<AcpInitializeResult> {
       this.closed = false;
       this.initResult = null;
+      this.settlePermissionRequests();
       const bin = this.opts.binary ?? 'agy';
       const args = this.opts.args ?? ['acp', '--process-per-session'];
-      const fullArgs = [...args];
-      if (this.opts.sandbox) fullArgs.push('--sandbox');
-      if (this.opts.skipPermissions) fullArgs.push('--dangerously-skip-permissions');
-      if (this.opts.agent) fullArgs.push('--agent', this.opts.agent);
-      if (this.opts.addDirs) {
-         for (const d of this.opts.addDirs) fullArgs.push('--add-dir', d);
-      }
+      const fullArgs = buildAcpWorkerArgs(args, this.opts);
 
       const proc = Bun.spawn([bin, ...fullArgs], {
          cwd: this.opts.cwd,
@@ -81,6 +107,7 @@ export class AcpClient {
 
       proc.exited.then(code => {
          if (this.proc !== proc) return;
+         this.settlePermissionRequests();
          for (const [, p] of this.pending) {
             p.reject(new Error(`agy acp exited with code ${code}`));
          }
@@ -228,6 +255,7 @@ export class AcpClient {
    stop(): void {
       this.closed = true;
       this.initResult = null;
+      this.settlePermissionRequests();
       for (const [, p] of this.pending) {
          p.reject(new Error('ACP client stopped'));
       }
@@ -357,17 +385,51 @@ export class AcpClient {
       }
    }
 
+   private enqueuePermissionRequest(id: JsonRpcId, params: AcpRequestPermissionParams): void {
+      this.permissionQueue.push({ id, params });
+      void this.pumpPermissionQueue();
+   }
+
+   private async pumpPermissionQueue(): Promise<void> {
+      if (this.activePermission) return;
+      const next = this.permissionQueue.shift();
+      if (!next) return;
+      this.activePermission = next;
+      let outcome: PermissionOutcome;
+      try {
+         outcome = await this.opts.onPermissionRequest(next.params);
+      } catch {
+         outcome = { outcome: 'cancelled' };
+      }
+      if (this.activePermission !== next) return;
+      this.activePermission = null;
+      this.sendPermissionOutcome(next.id, outcome);
+      void this.pumpPermissionQueue();
+   }
+
+   private sendPermissionOutcome(id: JsonRpcId, outcome: PermissionOutcome): void {
+      this.sendJson({
+         jsonrpc: '2.0',
+         id,
+         result: { outcome },
+      });
+   }
+
+   private settlePermissionRequests(): void {
+      const pending: QueuedPermissionRequest[] = [];
+      if (this.activePermission) pending.push(this.activePermission);
+      pending.push(...this.permissionQueue);
+      this.activePermission = null;
+      this.permissionQueue = [];
+      for (const item of pending) {
+         this.sendPermissionOutcome(item.id, { outcome: 'cancelled' });
+      }
+   }
+
    private async handleAgentRequest(req: JsonRpcRequest): Promise<void> {
       try {
          if (req.method === 'session/request_permission') {
-            const outcome = await this.opts.onPermissionRequest(
-               req.params as AcpRequestPermissionParams
-            );
-            this.sendJson({
-               jsonrpc: '2.0',
-               id: req.id,
-               result: { outcome },
-            });
+            this.enqueuePermissionRequest(req.id, req.params as AcpRequestPermissionParams);
             return;
          }
 

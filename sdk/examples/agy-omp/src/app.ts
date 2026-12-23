@@ -7,6 +7,7 @@ import { checkAgyAuthStatus, runAgyLogin, runAgyLogout } from './acp/agy-auth.ts
 import {
    type AgyOrchestratorConfig,
    classifyModelGroup,
+   defaultOrchestratorConfig,
    formatAgySettingsModelName,
    formatOrchestratorSummary,
    getOrchestratorWorkerCandidates,
@@ -144,9 +145,117 @@ interface PendingPermission {
 }
 
 interface QueuedPrompt {
+   id: number;
    text: string;
    displayText?: string;
    images?: AttachedImage[];
+}
+
+export interface SessionDeleteConfirmation {
+   targetId: string;
+   label: string;
+}
+
+export function reconcilePastedTexts(
+   text: string,
+   current: PastedTextChip[],
+   archive: ReadonlyMap<number, PastedTextChip>
+): PastedTextChip[] {
+   const kept = current.filter(p => text.includes(p.token));
+   for (const p of archive.values()) {
+      if (text.includes(p.token) && !kept.some(k => k.n === p.n)) kept.push(p);
+   }
+   return kept.sort((a, b) => a.n - b.n);
+}
+
+export function resolveEffectivePickerItemId(state: ModalPickerState): string | null {
+   const matched = fuzzyMatch(
+      filterPickerItems(state),
+      state.query,
+      it => `${it.label} ${it.detail ?? ''}`,
+      120
+   );
+   if (matched.length === 0) return null;
+   if (state.selectedId && matched.some(m => m.item.id === state.selectedId)) {
+      return state.selectedId;
+   }
+   return matched[0]!.item.id;
+}
+
+export function beginSessionDeleteConfirmation(
+   items: PickerItemData[],
+   selectedId: string | null
+): SessionDeleteConfirmation | null {
+   if (!selectedId) return null;
+   const target = items.find(it => it.id === selectedId);
+   return { targetId: selectedId, label: target?.label ?? selectedId };
+}
+
+export function getSessionDeleteTargetId(
+   confirmation: SessionDeleteConfirmation | null
+): string | null {
+   return confirmation?.targetId ?? null;
+}
+
+export function resolveQuestionDisplayNumberRow(
+   question: InteractiveQuestion,
+   number: number
+): number | null {
+   for (let idx = 0; idx < question.options.length; idx++) {
+      if (question.options[idx]!.index === number) return idx;
+   }
+   if (number === question.options.length + 1) return question.options.length;
+   return null;
+}
+
+export function parseQueuePromptId(itemId: string): number | null {
+   const match = /^q:(\d+)$/.exec(itemId);
+   if (!match) return null;
+   const id = Number.parseInt(match[1]!, 10);
+   return Number.isFinite(id) ? id : null;
+}
+
+export function resolveInputLayer(
+   overlayType: ActiveOverlay['type'],
+   hasPendingPermission: boolean,
+   permissionStyle: 'inline' | 'modal'
+): 'permission' | 'overlay' | 'editor' {
+   if (hasPendingPermission && permissionStyle === 'modal') return 'permission';
+   if (overlayType !== 'none') return 'overlay';
+   if (hasPendingPermission) return 'permission';
+   return 'editor';
+}
+
+export interface DraftCommandAnalysis {
+   shell: { mode: 'local' | 'inject'; command: string } | null;
+   slash: { cmd: string; arg: string } | null;
+}
+
+export function analyzeDraftCommand(
+   visibleDraft: string,
+   expandedDraft: string
+): DraftCommandAnalysis {
+   const visible = visibleDraft.trim();
+   const shell = visible.startsWith('!') ? parseShellEscape(expandedDraft) : null;
+   if (shell) {
+      return { shell: { mode: shell.mode, command: shell.command }, slash: null };
+   }
+   if (visible.startsWith('/')) {
+      const space = visible.search(/\s/);
+      const rawToken = (space === -1 ? visible.slice(1) : visible.slice(1, space)).trim();
+      const cmd = rawToken.toLowerCase();
+      const arg = space === -1 ? '' : expandedDraft.slice(space + 1).trim();
+      return { shell: null, slash: { cmd, arg } };
+   }
+   return { shell: null, slash: null };
+}
+
+export function canSubmitPermissionWithEnter(
+   permissionStyle: 'inline' | 'modal',
+   allowOptionCount: number
+): boolean {
+   if (permissionStyle === 'modal') return true;
+   return allowOptionCount <= 1;
 }
 
 const SETTINGS_FILE = join(homedir(), '.agy-omp-settings.json');
@@ -175,27 +284,10 @@ const DEFAULT_SETTINGS: UiSettings = {
    textPredict: true,
 };
 
-const AGY_OMP_SURFACE_CSS = `
-.sf-card[data-role='omp.welcome'] [data-role='omp.welcome.wordmark'] {
-  letter-spacing: -0.02em;
-}
-.sf-seg[data-id='dock.composer.bar.extras.orch'] {
-  color: var(--omp-statusLineModel, var(--accent-ink));
-}
-.sf-overlay[data-role='omp.overlay.context'] .sf-stats {
-  margin-bottom: 4px;
-}
-[data-role='omp.svg'],
-[data-role='omp.autograph'],
-[data-role='omp.embed'] {
-  margin: 6px 0;
-  border-radius: 10px;
-  max-width: 100%;
-}
-[data-role='omp.chart.card'] {
-  margin: 6px 0;
-}
-`.trim();
+const AGY_OMP_SURFACE_CSS = readFileSync(
+   new URL('./ui/surface.css', import.meta.url),
+   'utf8'
+).trim();
 
 export class AgyOmpApp {
    private opts: AppLaunchOptions;
@@ -262,11 +354,16 @@ export class AgyOmpApp {
    private streamStartedAt: number | null = null;
    private tokensPerSec = 0;
    private queuedPrompts: QueuedPrompt[] = [];
+   private queueSeq = 0;
    private attachedImages: AttachedImage[] = [];
    private pastedTexts: PastedTextChip[] = [];
+   private pasteArchive = new Map<number, PastedTextChip>();
    private imageSeq = 0;
    private pasteSeq = 0;
    private pendingPermission: PendingPermission | null = null;
+   private pendingPermissionQueue: PendingPermission[] = [];
+   private loadingSessionId: string | null = null;
+   private sessionDeleteConfirmation: SessionDeleteConfirmation | null = null;
 
    // UI overlays & completion
    private overlay: ActiveOverlay = { type: 'none' };
@@ -287,10 +384,15 @@ export class AgyOmpApp {
       this.checkpoints = new CheckpointManager(opts.cwd);
       this.settings = loadSettings();
       this.commands = new CommandRegistry(this.settings.recentCommands ?? []);
-      const agyCliSettings = readAgyCliSettings();
-      this.savedAgyModel =
-         typeof agyCliSettings.model === 'string' ? agyCliSettings.model : undefined;
-      this.orchestratorConfig = readOrchestratorConfig();
+      try {
+         const agyCliSettings = readAgyCliSettings();
+         this.savedAgyModel =
+            typeof agyCliSettings.model === 'string' ? agyCliSettings.model : undefined;
+         this.orchestratorConfig = readOrchestratorConfig();
+      } catch {
+         // Unreadable settings keep built-in defaults; writes stay blocked until fixed.
+         this.orchestratorConfig = defaultOrchestratorConfig();
+      }
 
       this.tsp = new TspClient(
          'acp',
@@ -322,6 +424,7 @@ export class AgyOmpApp {
          onStderr: line => this.handleAcpStderr(line),
          onExit: code => {
             if (!this.disposed) {
+               this.cancelAllPermissions();
                this.connecting = false;
                this.busy = false;
                this.connectionError = `Antigravity ACP process exited (code ${code ?? 'unknown'}).`;
@@ -387,6 +490,7 @@ export class AgyOmpApp {
       this.scheduleRender();
 
       try {
+         this.acp.setSkipPermissions(this.isSkipPermissionsActive());
          const init = await this.acp.start();
          if (init.agentInfo?.title || init.agentInfo?.name) {
             this.agentName = init.agentInfo.title || init.agentInfo.name;
@@ -406,15 +510,27 @@ export class AgyOmpApp {
          const continueLatest = connectOpts?.continueLatest;
          const isResuming = Boolean(resumeId || continueLatest);
          if (resumeId) {
-            sessionRes = await this.acp.loadSession(resumeId, this.opts.cwd);
+            this.loadingSessionId = resumeId;
+            try {
+               sessionRes = await this.acp.loadSession(resumeId, this.opts.cwd);
+            } finally {
+               this.loadingSessionId = null;
+            }
          } else if (continueLatest) {
             const listed = await this.acp
                .listSessions(this.opts.cwd)
                .catch(() => ({ sessions: [] }));
             const latest = listed.sessions[0];
-            sessionRes = latest
-               ? await this.acp.loadSession(latest.sessionId, this.opts.cwd)
-               : await this.acp.newSession(this.opts.cwd, this.opts.addDirs);
+            if (latest) {
+               this.loadingSessionId = latest.sessionId;
+               try {
+                  sessionRes = await this.acp.loadSession(latest.sessionId, this.opts.cwd);
+               } finally {
+                  this.loadingSessionId = null;
+               }
+            } else {
+               sessionRes = await this.acp.newSession(this.opts.cwd, this.opts.addDirs);
+            }
          } else {
             sessionRes = await this.acp.newSession(this.opts.cwd, this.opts.addDirs);
          }
@@ -458,10 +574,7 @@ export class AgyOmpApp {
          clearTimeout(this.toastTimer);
          this.toastTimer = null;
       }
-      if (this.pendingPermission) {
-         this.pendingPermission.resolve({ outcome: 'cancelled' });
-         this.pendingPermission = null;
-      }
+      this.cancelAllPermissions();
       this.tsp.setProgramStatus('idle');
       this.stats.close();
       this.acp.stop();
@@ -861,7 +974,8 @@ export class AgyOmpApp {
       this.activeTextItem = null;
    }
 
-   private handleSessionUpdate(_sessionId: string, update: AcpSessionUpdate): void {
+   private handleSessionUpdate(sessionId: string, update: AcpSessionUpdate): void {
+      if (sessionId !== this.sessionId && sessionId !== this.loadingSessionId) return;
       const now = Date.now();
 
       switch (update.sessionUpdate) {
@@ -1274,26 +1388,52 @@ export class AgyOmpApp {
          tool.pendingApproval = undefined;
       }
 
-      this.workingLabel = 'Waiting for approval';
-      this.emitProgramStatus('blocked');
-
       return new Promise(resolve => {
-         this.pendingPermission = {
+         const pending: PendingPermission = {
             toolCallId: params.toolCall.toolCallId,
             options: params.options,
             overlay,
             resolve,
          };
-         this.syncFocus();
-         this.scheduleRender();
-         if (useInline) {
-            queueMicrotask(() => {
-               if (!this.disposed) {
-                  this.tsp.reveal(`main.tool:${tool.toolCallId}`, 'end');
-               }
-            });
+         if (this.pendingPermission) {
+            this.pendingPermissionQueue.push(pending);
+            return;
          }
+         this.presentPermission(pending, useInline);
       });
+   }
+
+   private presentPermission(pending: PendingPermission, useInline: boolean): void {
+      this.pendingPermission = pending;
+      const tool = this.toolsByCallId.get(pending.toolCallId);
+      this.workingLabel = 'Waiting for approval';
+      this.emitProgramStatus('blocked');
+      this.syncFocus();
+      this.scheduleRender();
+      if (useInline && tool) {
+         queueMicrotask(() => {
+            if (!this.disposed && this.pendingPermission === pending) {
+               this.tsp.reveal(`main.tool:${tool.toolCallId}`, 'end');
+            }
+         });
+      }
+   }
+
+   private cancelAllPermissions(): void {
+      const all: PendingPermission[] = [];
+      if (this.pendingPermission) all.push(this.pendingPermission);
+      all.push(...this.pendingPermissionQueue);
+      this.pendingPermission = null;
+      this.pendingPermissionQueue = [];
+      for (const perm of all) {
+         const tool = this.toolsByCallId.get(perm.toolCallId);
+         if (tool) {
+            tool.pendingApproval = undefined;
+            tool.status = 'cancelled';
+            tool.endedAt = Date.now();
+         }
+         perm.resolve({ outcome: 'cancelled' });
+      }
    }
 
    private resolvePermission(action: 'deny' | 'option', optionId?: string): void {
@@ -1346,10 +1486,15 @@ export class AgyOmpApp {
          }
       }
 
-      this.workingLabel = 'Working';
-      this.emitProgramStatus('working');
-      this.syncFocus();
-      this.scheduleRender();
+      const next = this.pendingPermissionQueue.shift();
+      if (next) {
+         this.presentPermission(next, this.settings.permissionStyle !== 'modal');
+      } else {
+         this.workingLabel = 'Working';
+         this.emitProgramStatus('working');
+         this.syncFocus();
+         this.scheduleRender();
+      }
    }
 
    private handleAcpStderr(line: string): void {
@@ -1495,6 +1640,13 @@ export class AgyOmpApp {
                lineCount,
                charCount,
             });
+            this.pasteArchive.set(n, {
+               n,
+               token,
+               content: normalized,
+               lineCount,
+               charCount,
+            });
             this.editor.insert(token);
             this.completionDismissedAtText = null;
             this.completionSelectedId = null;
@@ -1558,9 +1710,10 @@ export class AgyOmpApp {
       this.editor.clear();
       this.attachedImages = [];
       this.pastedTexts = [];
+      this.pasteArchive.clear();
       this.completionDismissedAtText = null;
       this.completionSelectedId = null;
-      await this.submitPromptText(expanded, images, raw || undefined);
+      await this.submitPromptText(expanded, images, raw || undefined, raw);
    }
 
    private recordCommandUsage(cmdName: string): void {
@@ -1572,11 +1725,14 @@ export class AgyOmpApp {
    private async submitPromptText(
       raw: string,
       images: AttachedImage[] = [],
-      displayPrompt?: string
+      displayPrompt?: string,
+      visibleText?: string
    ): Promise<void> {
       this.lastGhostPrediction = undefined;
 
-      const shellEsc = parseShellEscape(raw);
+      const visible = (visibleText ?? raw).trim();
+      const command = analyzeDraftCommand(visible, raw);
+      const shellEsc = command.shell;
       if (shellEsc) {
          if (shellEsc.mode === 'local') {
             this.items.push({
@@ -1620,11 +1776,8 @@ export class AgyOmpApp {
          return;
       }
 
-      if (raw.startsWith('/')) {
-         const space = raw.search(/\s/);
-         const rawToken = (space === -1 ? raw.slice(1) : raw.slice(1, space)).trim();
-         const cmd = rawToken.toLowerCase();
-         const arg = space === -1 ? '' : raw.slice(space + 1).trim();
+      if (command.slash) {
+         const { cmd, arg } = command.slash;
 
          if (await this.tryRunBuiltinCommand(cmd, arg)) {
             this.recordCommandUsage(cmd);
@@ -1649,6 +1802,7 @@ export class AgyOmpApp {
       const shownPrompt = displayPrompt ?? raw;
       if (this.busy) {
          this.queuedPrompts.push({
+            id: ++this.queueSeq,
             text: finalPrompt,
             ...(shownPrompt !== finalPrompt ? { displayText: shownPrompt } : {}),
             ...(images.length > 0 ? { images } : {}),
@@ -1976,7 +2130,8 @@ export class AgyOmpApp {
       displayPrompt?: string,
       images: AttachedImage[] = []
    ): Promise<void> {
-      if (!this.sessionId) return;
+      const turnSessionId = this.sessionId;
+      if (!turnSessionId) return;
 
       this.items.push({
          id: this.nextId('e'),
@@ -2013,7 +2168,7 @@ export class AgyOmpApp {
       }
 
       try {
-         const res = await this.acp.prompt(this.sessionId, blocks);
+         const res = await this.acp.prompt(turnSessionId, blocks);
          this.finishOpenThoughts();
          const finishedText = this.activeTextItem as Extract<
             TranscriptItem,
@@ -2043,7 +2198,7 @@ export class AgyOmpApp {
          }
 
          this.stats.recordTurn({
-            sessionId: this.sessionId,
+            sessionId: turnSessionId,
             model: this.getModelLabel(),
             cwd: this.opts.cwd,
             durationMs: elapsed,
@@ -2086,10 +2241,24 @@ export class AgyOmpApp {
          this.scheduleRender();
 
          const next = this.queuedPrompts.shift();
-         if (next && !this.disposed) {
+         if (this.overlay.type === 'picker' && this.overlay.state.kind === 'queue') {
+            this.refreshQueuePicker();
+         }
+         if (next && !this.disposed && this.sessionId === turnSessionId) {
             void this.executeTurn(next.text, next.displayText ?? next.text, next.images ?? []);
          }
       }
+   }
+
+   private refreshQueuePicker(): void {
+      if (this.overlay.type !== 'picker' || this.overlay.state.kind !== 'queue') return;
+      if (this.queuedPrompts.length === 0) {
+         this.overlay = { type: 'none' };
+         this.syncFocus();
+         this.scheduleRender();
+         return;
+      }
+      this.openQueuePicker();
    }
 
    private cancelTurn(): void {
@@ -2153,6 +2322,16 @@ export class AgyOmpApp {
    }
 
    private async resumeSession(sessionId: string): Promise<void> {
+      if (this.busy) {
+         this.addNotice(
+            'warning',
+            'Session busy',
+            'Wait for the current turn to finish (or press Esc) before switching sessions.'
+         );
+         this.scheduleRender();
+         return;
+      }
+      const prevSessionId = this.sessionId;
       this.overlay = { type: 'none' };
       this.items = [];
       this.activeThoughtItem = null;
@@ -2161,6 +2340,8 @@ export class AgyOmpApp {
       this.latestPlanEntries = [];
       this.toolsByCallId.clear();
       this.lastAssistantText = '';
+      this.queuedPrompts = [];
+      this.loadingSessionId = sessionId;
       this.syncFocus();
       this.scheduleRender();
 
@@ -2171,7 +2352,10 @@ export class AgyOmpApp {
          this.finishOpenText();
          this.showToast('info', 'Session resumed', sessionId);
       } catch (err) {
+         this.sessionId = prevSessionId;
          this.addNotice('error', 'Failed to resume session', String(err));
+      } finally {
+         this.loadingSessionId = null;
       }
       this.syncFocus();
       this.scheduleRender();
@@ -2601,6 +2785,7 @@ export class AgyOmpApp {
    }
 
    private async openResumePicker(allFolders = false): Promise<void> {
+      this.sessionDeleteConfirmation = null;
       const canDelete = Boolean(
          this.acp.getInitializeResult()?.agentCapabilities?.sessionCapabilities?.delete
       );
@@ -3011,6 +3196,7 @@ export class AgyOmpApp {
       } else if (itemId === 'ui:autoApprovePermissions') {
          const enabled = value === null ? false : Boolean(value);
          this.settings.autoApprovePermissions = enabled;
+         this.acp.setSkipPermissions(this.isSkipPermissionsActive());
          saveSettings(this.settings);
          this.showToast(
             enabled ? 'warning' : 'info',
@@ -3095,7 +3281,7 @@ export class AgyOmpApp {
    }
 
    private buildPickerPreview(state: ModalPickerState): TspNode[] | undefined {
-      const selId = state.selectedId;
+      const selId = resolveEffectivePickerItemId(state);
       if (!selId) return undefined;
 
       if (
@@ -3578,9 +3764,15 @@ export class AgyOmpApp {
    }
 
    private handleKey(key: KeyEvent): void {
+      const inputLayer = resolveInputLayer(
+         this.overlay.type,
+         this.pendingPermission !== null,
+         this.settings.permissionStyle === 'modal' ? 'modal' : 'inline'
+      );
+
       // Ctrl+C: close overlay / cancel turn / clear draft / exit on double Ctrl+C
       if (key.ctrl && key.name === 'c') {
-         if (this.pendingPermission) {
+         if (inputLayer === 'permission') {
             this.resolvePermission('deny');
             return;
          }
@@ -3602,6 +3794,7 @@ export class AgyOmpApp {
             this.editor.clear();
             this.attachedImages = [];
             this.pastedTexts = [];
+            this.pasteArchive.clear();
             this.completionDismissedAtText = null;
             this.completionSelectedId = null;
             this.scheduleRender();
@@ -3626,6 +3819,13 @@ export class AgyOmpApp {
          !this.pendingPermission
       ) {
          this.shutdown(false);
+         return;
+      }
+
+      // Pending Permission Prompt keys take precedence whenever the permission
+      // modal is the visible layer (matching buildLayerRegion precedence).
+      if (inputLayer === 'permission') {
+         this.handlePendingPermissionKey(key);
          return;
       }
 
@@ -3681,47 +3881,9 @@ export class AgyOmpApp {
          return;
       }
 
-      // 3. Pending Permission Prompt keys
+      // 3. Pending Permission Prompt keys (inline style when no overlay is visible)
       if (this.pendingPermission) {
-         const tool = this.toolsByCallId.get(this.pendingPermission.toolCallId);
-         const allowOpts = this.pendingPermission.options.filter(
-            o => o.kind !== 'reject_once' && o.kind !== 'reject_always'
-         );
-         if (
-            tool?.pendingApproval &&
-            allowOpts.length > 1 &&
-            (key.name === 'up' ||
-               key.name === 'down' ||
-               key.name === 'left' ||
-               key.name === 'right')
-         ) {
-            const curIdx = Math.max(
-               0,
-               allowOpts.findIndex(o => o.optionId === tool.pendingApproval!.selectedOptionId)
-            );
-            const delta = key.name === 'down' || key.name === 'right' ? 1 : -1;
-            tool.pendingApproval.selectedOptionId =
-               allowOpts[(curIdx + delta + allowOpts.length) % allowOpts.length]!.optionId;
-            this.scheduleRender();
-            return;
-         }
-         if (key.name === 'escape') {
-            this.resolvePermission('deny');
-            return;
-         }
-         if (key.name === 'enter' || key.text === '1') {
-            this.resolvePermission('option');
-            return;
-         }
-         if (key.text && /^[2-9]$/.test(key.text)) {
-            const primary = allowOpts.find(o => o.kind === 'allow_once') ?? allowOpts[0];
-            const secondary = allowOpts.filter(o => o !== primary);
-            const idx = Number.parseInt(key.text, 10) - 2;
-            if (secondary[idx]) {
-               this.resolvePermission('option', secondary[idx]!.optionId);
-            }
-            return;
-         }
+         this.handlePendingPermissionKey(key);
          return;
       }
 
@@ -3788,6 +3950,7 @@ export class AgyOmpApp {
                this.editor.clear();
                this.attachedImages = [];
                this.pastedTexts = [];
+               this.pasteArchive.clear();
                this.completionDismissedAtText = null;
                this.completionSelectedId = null;
                this.lastEscAt = 0;
@@ -3985,14 +4148,22 @@ export class AgyOmpApp {
       }
       if (key.ctrl && key.shift && key.name === 'z') {
          if (this.editor.redo()) {
-            this.pastedTexts = pruneUnusedPastes(this.editor.text, this.pastedTexts);
+            this.pastedTexts = reconcilePastedTexts(
+               this.editor.text,
+               this.pastedTexts,
+               this.pasteArchive
+            );
             this.scheduleRender();
          }
          return;
       }
       if (key.ctrl && key.name === 'z') {
          if (this.editor.undo()) {
-            this.pastedTexts = pruneUnusedPastes(this.editor.text, this.pastedTexts);
+            this.pastedTexts = reconcilePastedTexts(
+               this.editor.text,
+               this.pastedTexts,
+               this.pasteArchive
+            );
             this.scheduleRender();
          }
          return;
@@ -4263,8 +4434,8 @@ export class AgyOmpApp {
    }
 
    private openQueuePicker(): void {
-      const items: PickerItemData[] = this.queuedPrompts.map((q, idx) => ({
-         id: `q:${idx}`,
+      const items: PickerItemData[] = this.queuedPrompts.map(q => ({
+         id: `q:${q.id}`,
          label: (q.displayText ?? q.text).replace(/\s+/g, ' ').trim(),
          detail: q.images?.length ? `${q.images.length} attached image(s)` : 'Queued follow-up',
          icon: 'list',
@@ -4371,9 +4542,9 @@ export class AgyOmpApp {
       }
 
       if (key.text && /^[1-9]$/.test(key.text)) {
-         const idx = Number.parseInt(key.text, 10) - 1;
-         if (idx < optCount) {
-            const res = applyQuestionOptionAction(state, idx);
+         const rowIdx = resolveQuestionDisplayNumberRow(q, Number.parseInt(key.text, 10));
+         if (rowIdx !== null) {
+            const res = applyQuestionOptionAction(state, rowIdx);
             if (res.submitNow) {
                const text = formatQuestionAnswers(res.state);
                this.overlay = { type: 'none' };
@@ -4424,6 +4595,61 @@ export class AgyOmpApp {
       }
    }
 
+   private handlePendingPermissionKey(key: KeyEvent): void {
+      const pending = this.pendingPermission;
+      if (!pending) return;
+      const tool = this.toolsByCallId.get(pending.toolCallId);
+      const allowOpts = pending.options.filter(
+         o => o.kind !== 'reject_once' && o.kind !== 'reject_always'
+      );
+      const primaryAllow = allowOpts.find(o => o.kind === 'allow_once') ?? allowOpts[0];
+      const isModal = this.settings.permissionStyle === 'modal';
+
+      if (
+         tool?.pendingApproval &&
+         allowOpts.length > 1 &&
+         (key.name === 'up' || key.name === 'down' || key.name === 'left' || key.name === 'right')
+      ) {
+         const curIdx = Math.max(
+            0,
+            allowOpts.findIndex(o => o.optionId === tool.pendingApproval!.selectedOptionId)
+         );
+         const delta = key.name === 'down' || key.name === 'right' ? 1 : -1;
+         tool.pendingApproval.selectedOptionId =
+            allowOpts[(curIdx + delta + allowOpts.length) % allowOpts.length]!.optionId;
+         this.scheduleRender();
+         return;
+      }
+      if (key.name === 'escape') {
+         this.resolvePermission('deny');
+         return;
+      }
+      if (key.name === 'enter' || key.text === '1') {
+         if (!canSubmitPermissionWithEnter(isModal ? 'modal' : 'inline', allowOpts.length)) {
+            this.showToast(
+               'info',
+               'Choose the scope on the approval card',
+               'Click Allow on the card to confirm the scope shown there',
+               2200
+            );
+            return;
+         }
+         const optionId = isModal
+            ? primaryAllow?.optionId
+            : (tool?.pendingApproval?.selectedOptionId ?? primaryAllow?.optionId);
+         this.resolvePermission('option', optionId);
+         return;
+      }
+      if (key.text && /^[2-9]$/.test(key.text)) {
+         const secondary = allowOpts.filter(o => o !== primaryAllow);
+         const idx = Number.parseInt(key.text, 10) - 2;
+         if (secondary[idx]) {
+            this.resolvePermission('option', secondary[idx]!.optionId);
+         }
+         return;
+      }
+   }
+
    private handleModalPickerKey(state: ModalPickerState, key: KeyEvent): void {
       const scopedItems = filterPickerItems(state);
       const matched = fuzzyMatch(
@@ -4436,9 +4662,11 @@ export class AgyOmpApp {
       if (key.name === 'escape') {
          if (state.confirm) {
             state.confirm = undefined;
+            this.sessionDeleteConfirmation = null;
             this.scheduleRender();
             return;
          }
+         this.sessionDeleteConfirmation = null;
          this.overlay = { type: 'none' };
          this.syncFocus();
          this.scheduleRender();
@@ -4526,8 +4754,14 @@ export class AgyOmpApp {
       }
 
       if (key.name === 'enter') {
-         if (state.confirm && state.kind === 'sessions' && state.selectedId) {
-            const delId = state.selectedId;
+         if (state.confirm && state.kind === 'sessions') {
+            const delId = getSessionDeleteTargetId(this.sessionDeleteConfirmation);
+            this.sessionDeleteConfirmation = null;
+            if (!delId) {
+               state.confirm = undefined;
+               this.scheduleRender();
+               return;
+            }
             state.confirm = undefined;
             void this.acp
                .deleteSession(delId)
@@ -4541,7 +4775,7 @@ export class AgyOmpApp {
                });
             return;
          }
-         const targetId = state.selectedId ?? matched[0]?.item.id;
+         const targetId = resolveEffectivePickerItemId(state);
          if (targetId) this.activateModalPickerItem(state, targetId);
          return;
       }
@@ -4563,6 +4797,7 @@ export class AgyOmpApp {
    private activateModalPickerItem(state: ModalPickerState, itemId: string): void {
       const kind = state.kind;
 
+      this.sessionDeleteConfirmation = null;
       this.overlay = { type: 'none' };
       this.syncFocus();
       this.scheduleRender();
@@ -4663,8 +4898,9 @@ export class AgyOmpApp {
             this.scheduleRender();
          });
       } else if (kind === 'queue') {
-         const idx = Number.parseInt(itemId.replace(/^q:/, ''), 10);
-         if (Number.isFinite(idx) && this.queuedPrompts[idx]) {
+         const queueId = parseQueuePromptId(itemId);
+         const idx = queueId === null ? -1 : this.queuedPrompts.findIndex(q => q.id === queueId);
+         if (idx >= 0) {
             const [removed] = this.queuedPrompts.splice(idx, 1);
             if (removed) {
                const txt = removed.displayText ?? removed.text;
@@ -4708,7 +4944,11 @@ export class AgyOmpApp {
 
       if (ev.ev === 'undo' && ev.id === DRAFT_EDITOR_ID) {
          if (this.editor.undo()) {
-            this.pastedTexts = pruneUnusedPastes(this.editor.text, this.pastedTexts);
+            this.pastedTexts = reconcilePastedTexts(
+               this.editor.text,
+               this.pastedTexts,
+               this.pasteArchive
+            );
             this.scheduleRender();
          }
          return;
@@ -4871,14 +5111,16 @@ export class AgyOmpApp {
             this.activateModalPickerItem(state, ev.item);
          } else if (ev.ev === 'action') {
             if (ev.act === 'close' || ev.act === 'escape') {
+               this.sessionDeleteConfirmation = null;
                this.overlay = { type: 'none' };
                this.syncFocus();
                this.scheduleRender();
             } else if (ev.act === 'clear') {
                state.query = '';
                this.scheduleRender();
-            } else if (ev.act === 'use' && state.selectedId) {
-               this.activateModalPickerItem(state, state.selectedId);
+            } else if (ev.act === 'use') {
+               const targetId = resolveEffectivePickerItemId(state);
+               if (targetId) this.activateModalPickerItem(state, targetId);
             } else if (
                ev.act === 'tab' &&
                state.kind === 'sessions' &&
@@ -4900,8 +5142,10 @@ export class AgyOmpApp {
                   this.scheduleRender();
                }
             } else if (ev.act === 'delete' && state.kind === 'queue' && state.selectedId) {
-               const idx = Number.parseInt(state.selectedId.replace(/^q:/, ''), 10);
-               if (Number.isFinite(idx) && idx >= 0 && idx < this.queuedPrompts.length) {
+               const queueId = parseQueuePromptId(state.selectedId);
+               const idx =
+                  queueId === null ? -1 : this.queuedPrompts.findIndex(q => q.id === queueId);
+               if (idx >= 0) {
                   this.queuedPrompts.splice(idx, 1);
                   if (this.queuedPrompts.length === 0) {
                      this.overlay = { type: 'none' };
@@ -4911,21 +5155,27 @@ export class AgyOmpApp {
                   }
                   this.scheduleRender();
                }
-            } else if (ev.act === 'delete' && state.kind === 'sessions' && state.selectedId) {
-               const target = state.items.find(it => it.id === state.selectedId);
+            } else if (ev.act === 'delete' && state.kind === 'sessions') {
+               const confirmation = beginSessionDeleteConfirmation(
+                  state.items,
+                  resolveEffectivePickerItemId(state)
+               );
+               if (!confirmation) return;
+               this.sessionDeleteConfirmation = confirmation;
                state.confirm = {
-                  text: `Delete "${target?.label ?? state.selectedId}"?`,
+                  text: `Delete "${confirmation.label}"?`,
                   act: 'confirm-delete',
                   label: 'Delete',
                };
                this.scheduleRender();
-            } else if (
-               ev.act === 'confirm-delete' &&
-               state.kind === 'sessions' &&
-               state.selectedId
-            ) {
-               const delId = state.selectedId;
+            } else if (ev.act === 'confirm-delete' && state.kind === 'sessions') {
+               const delId = getSessionDeleteTargetId(this.sessionDeleteConfirmation);
+               this.sessionDeleteConfirmation = null;
                state.confirm = undefined;
+               if (!delId) {
+                  this.scheduleRender();
+                  return;
+               }
                void this.acp
                   .deleteSession(delId)
                   .then(() => {
@@ -4938,6 +5188,7 @@ export class AgyOmpApp {
                   });
             } else if (ev.act === 'cancel' && state.confirm) {
                state.confirm = undefined;
+               this.sessionDeleteConfirmation = null;
                this.scheduleRender();
             } else if (
                ev.act === 'level' &&
@@ -5117,6 +5368,7 @@ export class AgyOmpApp {
             const idx = Number.parseInt(ev.act.slice(14), 10);
             if (Number.isFinite(idx) && idx >= 0 && idx < this.queuedPrompts.length) {
                this.queuedPrompts.splice(idx, 1);
+               this.refreshQueuePicker();
                this.scheduleRender();
             }
             return;

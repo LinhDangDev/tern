@@ -1018,6 +1018,112 @@ async function readWindowsPsTextFallback(): Promise<string | null> {
    return trimmed.length > 0 ? trimmed : null;
 }
 
+function imageResultFromBytes(bytes: Uint8Array | null): ClipboardReadResult | null {
+   if (!bytes || bytes.length === 0) return null;
+   const mime = sniffImageMime(bytes);
+   if (!mime || mime === 'image/bmp') return null;
+   const dims = getImageDimensions(bytes, mime);
+   return {
+      kind: 'image',
+      bytes,
+      mimeType: mime,
+      ...(dims ? { width: dims.width, height: dims.height } : {}),
+   };
+}
+
+async function captureCommandBytes(cmd: string[], timeoutMs = 3500): Promise<Uint8Array | null> {
+   try {
+      const proc = Bun.spawn(cmd, { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore' });
+      const timer = setTimeout(() => {
+         try {
+            proc.kill();
+         } catch {
+            // ignore
+         }
+      }, timeoutMs);
+      const bytes = new Uint8Array(
+         await new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer()
+      );
+      const code = await proc.exited;
+      clearTimeout(timer);
+      if (code !== 0 || bytes.length === 0) return null;
+      return bytes;
+   } catch {
+      return null;
+   }
+}
+
+/** Decodes `osascript`'s `«data PNGf…»` hex dump into image bytes. */
+export function decodeMacClipboardPngHex(raw: string): Uint8Array | null {
+   const m = /data\s+PNGf\s*([0-9A-Fa-f]+)/i.exec(raw);
+   if (!m?.[1] || m[1].length % 2 !== 0) return null;
+   const bytes = new Uint8Array(m[1].length / 2);
+   for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Number.parseInt(m[1].slice(i * 2, i * 2 + 2), 16);
+   }
+   return bytes;
+}
+
+async function readDarwinClipboardImage(): Promise<ClipboardReadResult | null> {
+   const out = await captureCommandBytes(['osascript', '-e', 'get the clipboard as «class PNGf»']);
+   if (!out) return null;
+   const bytes = decodeMacClipboardPngHex(new TextDecoder().decode(out));
+   return imageResultFromBytes(bytes);
+}
+
+/** Picks the best image MIME target advertised by `wl-paste --list-types` / `xclip -t TARGETS`. */
+export function pickLinuxClipboardImageMime(typeList: string): SupportedImageMime | null {
+   const types = typeList
+      .split(/\r?\n/)
+      .map(t => t.trim().toLowerCase())
+      .filter(Boolean);
+   for (const mime of ['image/png', 'image/webp', 'image/jpeg', 'image/gif'] as const) {
+      if (types.includes(mime)) return mime;
+   }
+   return null;
+}
+
+async function readLinuxClipboardImage(): Promise<ClipboardReadResult | null> {
+   const wayland = Boolean(process.env.WAYLAND_DISPLAY);
+   if (wayland) {
+      const typeBytes = await captureCommandBytes(['wl-paste', '--list-types']);
+      const mime = typeBytes
+         ? pickLinuxClipboardImageMime(new TextDecoder().decode(typeBytes))
+         : null;
+      if (mime) {
+         const bytes = await captureCommandBytes(['wl-paste', '--type', mime, '--no-newline']);
+         const image = imageResultFromBytes(bytes);
+         if (image) return image;
+      }
+   }
+   if (process.env.DISPLAY || !wayland) {
+      const targetBytes = await captureCommandBytes([
+         'xclip',
+         '-selection',
+         'clipboard',
+         '-t',
+         'TARGETS',
+         '-o',
+      ]);
+      const mime = targetBytes
+         ? pickLinuxClipboardImageMime(new TextDecoder().decode(targetBytes))
+         : null;
+      if (mime) {
+         const bytes = await captureCommandBytes([
+            'xclip',
+            '-selection',
+            'clipboard',
+            '-t',
+            mime,
+            '-o',
+         ]);
+         const image = imageResultFromBytes(bytes);
+         if (image) return image;
+      }
+   }
+   return null;
+}
+
 export async function readClipboard(): Promise<ClipboardReadResult> {
    if (process.platform === 'win32') {
       const sync = readWindowsClipboardSync();
@@ -1038,7 +1144,14 @@ export async function readClipboard(): Promise<ClipboardReadResult> {
       return { kind: 'empty' };
    }
 
-   // POSIX fallback (macOS pbpaste / Linux wl-paste or xclip)
+   // macOS (osascript PNG flavor) and Linux (wl-paste / xclip image targets)
+   const image =
+      process.platform === 'darwin'
+         ? await readDarwinClipboardImage()
+         : await readLinuxClipboardImage();
+   if (image) return image;
+
+   // POSIX text fallback (macOS pbpaste / Linux wl-paste or xclip)
    const text = await readClipboardText();
    return text ? { kind: 'text', text } : { kind: 'empty' };
 }

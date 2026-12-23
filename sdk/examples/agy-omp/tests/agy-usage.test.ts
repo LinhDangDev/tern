@@ -149,7 +149,8 @@ describe('agy-usage quota helpers', () => {
          '**Antigravity Quota** (Gemini Models): **weekly 43%** · **5h 93%** remaining'
       );
       expect(md).toContain('| **Gemini Models** (active) | 5-Hour | **93%** | 3h 52m |');
-      expect(md).toContain('| Claude and GPT models | 5-Hour | **8%** | Full |');
+      // Missing reset time on a non-full bucket is unknown, not "Full".
+      expect(md).toContain('| Claude and GPT models | 5-Hour | **8%** | Unknown |');
 
       const errMd = formatUsageMarkdown({ fetchedAt: nowMs, groups: [], error: 'not logged in' });
       expect(errMd).toContain('Could not fetch Antigravity quota usage: not logged in.');

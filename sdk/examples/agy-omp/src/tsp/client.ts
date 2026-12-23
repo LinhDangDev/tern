@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
+import { blobId, encodeMessage } from '../../../../typescript/src/wire.ts';
 import { diffChildren } from './differ.ts';
 import { PtyInputParser } from './parser.ts';
 import type {
@@ -33,10 +34,12 @@ export class TspClient {
    private parser = new PtyInputParser();
    private surfaceId: string;
    private seq = 0;
+   /** Highest frame sequence Tern acknowledged; credits return for every frame up to it. */
+   private ackedSeq = 0;
    private chunkSeq = 0;
    private maxApc = 65536;
    private maxCredits = 2;
-   private inFlight = 0;
+   private stdinDecoder = new StringDecoder('utf8');
    private cols = process.stdout.columns || 120;
    private dark = true;
    private hour12 = false;
@@ -64,7 +67,7 @@ export class TspClient {
       this.callbacks = callbacks;
       this.appName = options.app ?? 'agy';
       this.appVer = options.ver ?? '0.1.0';
-      this.onDataBound = (chunk: Buffer) => this.handleStdin(chunk.toString('utf8'));
+      this.onDataBound = (chunk: Buffer) => this.handleStdin(this.stdinDecoder.write(chunk));
    }
 
    getCols(): number {
@@ -209,9 +212,7 @@ export class TspClient {
          typeof data === 'string'
             ? Buffer.from(data, 'utf8')
             : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-      const id = createHash('sha256')
-         .update(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))
-         .digest('hex');
+      const id = blobId(bytes);
       if (this.closed) return id;
       const b64 = bytes.toString('base64');
       if (!this.surfaceOpen && this.pendingOpen) {
@@ -223,26 +224,14 @@ export class TspClient {
    }
 
    private writeBlobFrames(mime: string, b64: string): void {
-      const limit = Math.max(4096, this.maxApc - 96);
-      if (b64.length + mime.length + 16 <= limit) {
-         this.writeRaw(`${ESC}_tsp;b;mime=${mime};${b64}${ST}`);
-         return;
-      }
-      const cid = `b${(++this.chunkSeq).toString(36)}`;
-      let offset = 0;
-      let first = true;
-      while (offset < b64.length) {
-         const slice = b64.slice(offset, offset + limit);
-         offset += slice.length;
-         const more = offset < b64.length;
-         const params = [
-            `c=${cid}`,
-            ...(more ? ['m=1'] : []),
-            ...(first ? [`mime=${mime}`] : []),
-         ].join(';');
-         first = false;
-         this.writeRaw(`${ESC}_tsp;b;${params};${slice}${ST}`);
-      }
+      // SDK wire encoder chunks on UTF-8 boundaries and never starts a chunk with a
+      // parameter-shaped segment (`key=value;`), matching Tern's `tsp_chunks`.
+      const bytes = encodeMessage('b', b64, {
+         params: mime ? [['mime', mime]] : [],
+         limit: this.maxApc,
+         chunk: () => `b${(++this.chunkSeq).toString(36)}`,
+      });
+      this.writeRaw(new TextDecoder().decode(bytes));
    }
 
    /**
@@ -286,6 +275,11 @@ export class TspClient {
       this.writeRaw(`${ESC}]0;${title.replace(/\p{Cc}/gu, '')}${ST}`);
    }
 
+   /** Frames sent but not yet covered by Tern's latest ack. */
+   private inFlight(): number {
+      return this.seq - this.ackedSeq;
+   }
+
    render(regions: SurfaceRegions, extraOps?: TspOp[]): void {
       if (this.closed || !this.surfaceOpen) {
          if (this.pendingOpen) this.pendingOpen.initialRegions = regions;
@@ -296,7 +290,7 @@ export class TspClient {
          this.pendingOps.push(...extraOps);
       }
 
-      if (this.inFlight >= this.maxCredits) {
+      if (this.inFlight() >= this.maxCredits) {
          // Fold renders while waiting for ack credits
          this.pendingRender = regions;
          return;
@@ -307,7 +301,7 @@ export class TspClient {
 
    sendOps(ops: TspOp[]): void {
       if (this.closed || !this.surfaceOpen || ops.length === 0) return;
-      if (this.inFlight >= this.maxCredits) {
+      if (this.inFlight() >= this.maxCredits) {
          this.pendingOps.push(...ops);
          return;
       }
@@ -368,7 +362,6 @@ export class TspClient {
 
    private sendFrame(ops: TspOp[]): void {
       this.seq += 1;
-      this.inFlight += 1;
       this.sendMessage('f', {
          sf: this.surfaceId,
          s: this.seq,
@@ -377,27 +370,14 @@ export class TspClient {
    }
 
    private sendMessage(verb: string, payload: Record<string, unknown>): void {
-      const body = JSON.stringify(payload);
-      const bytes = Buffer.from(body, 'utf8');
-      const limit = Math.max(4096, this.maxApc - 64);
-
-      if (bytes.length <= limit) {
-         this.writeRaw(`${ESC}_tsp;${verb};${body}${ST}`);
-         return;
-      }
-
-      // Chunk message per TSP transport spec: c=<id>;m=1; on all but last chunk
-      const cid = `k${(++this.chunkSeq).toString(36)}`;
-      let offset = 0;
-      while (offset < bytes.length) {
-         let end = Math.min(offset + limit, bytes.length);
-         // Avoid starting next chunk with a key=value; shape (simple safety: back up if needed)
-         const slice = bytes.subarray(offset, end).toString('utf8');
-         const more = end < bytes.length;
-         const params = more ? `c=${cid};m=1;` : `c=${cid};`;
-         this.writeRaw(`${ESC}_tsp;${verb};${params}${slice}${ST}`);
-         offset = end;
-      }
+      // Use the SDK wire encoder so chunking never splits a UTF-8 character and
+      // never leaves a chunk leading with `key=value;` (Tern would read it as a
+      // parameter and drop it from the body).
+      const bytes = encodeMessage(verb, JSON.stringify(payload), {
+         limit: this.maxApc,
+         chunk: () => `k${(++this.chunkSeq).toString(36)}`,
+      });
+      this.writeRaw(new TextDecoder().decode(bytes));
    }
 
    private writeRaw(data: string): void {
@@ -481,15 +461,20 @@ export class TspClient {
       if (item.type === 'tsp-event') {
          const ev = item.payload;
          if (ev.ev === 'ack') {
-            this.inFlight = Math.max(0, this.inFlight - 1);
-            if (this.pendingRender && this.inFlight < this.maxCredits) {
-               const next = this.pendingRender;
-               this.pendingRender = null;
-               this.flushRender(next);
-            } else if (this.pendingOps.length > 0 && this.inFlight < this.maxCredits) {
-               const ops = this.pendingOps;
-               this.pendingOps = [];
-               this.sendFrame(ops);
+            // Tern coalesces acks to the highest drawn sequence, so one ack can
+            // cover several frames: credit every frame up to `s`.
+            const acked = typeof ev.s === 'number' ? Math.min(ev.s, this.seq) : this.seq;
+            if (acked > this.ackedSeq) this.ackedSeq = acked;
+            if (this.inFlight() < this.maxCredits) {
+               if (this.pendingRender) {
+                  const next = this.pendingRender;
+                  this.pendingRender = null;
+                  this.flushRender(next);
+               } else if (this.pendingOps.length > 0) {
+                  const ops = this.pendingOps;
+                  this.pendingOps = [];
+                  this.sendFrame(ops);
+               }
             }
             return;
          }

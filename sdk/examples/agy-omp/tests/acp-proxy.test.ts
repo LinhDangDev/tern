@@ -120,7 +120,10 @@ describe('AgyAcpProxy helpers for Tern native ACP', () => {
       expect(names[1]).toBe('skills');
       expect(names[2]).toBe('usage');
       expect(names).toContain('login');
-      expect(names).toContain('logout');
+      expect(names).toContain('signout');
+      expect(names).toContain('restore');
+      expect(names).not.toContain('logout');
+      expect(names).not.toContain('rewind');
       expect(names).toContain('ck:cook');
       expect(names).not.toContain('ck-cook');
       expect(names).toContain('local-audit');
@@ -175,9 +178,15 @@ describe('AgyAcpProxy helpers for Tern native ACP', () => {
          cmd: 'login',
          arg: 'status',
       });
-      expect(rewritePromptBlocks([{ type: 'text', text: '/logout' }], reg).localCommand).toEqual({
-         cmd: 'logout',
+      expect(rewritePromptBlocks([{ type: 'text', text: '/signout' }], reg).localCommand).toEqual({
+         cmd: 'signout',
          arg: '',
+      });
+      expect(
+         rewritePromptBlocks([{ type: 'text', text: '/restore cp-1' }], reg).localCommand
+      ).toEqual({
+         cmd: 'restore',
+         arg: 'cp-1',
       });
 
       const rw1 = rewritePromptBlocks([{ type: 'text', text: '/skill:cook --tdd add tests' }], reg);
@@ -197,10 +206,10 @@ describe('AgyAcpProxy helpers for Tern native ACP', () => {
 
       // New OMP parity local commands & shell escape & quick-pick rewrites
       expect(
-         rewritePromptBlocks([{ type: 'text', text: '/rewind cp-1' }], reg).localCommand
+         rewritePromptBlocks([{ type: 'text', text: '/checkpoint cp-2' }], reg).localCommand
       ).toEqual({
-         cmd: 'rewind',
-         arg: 'cp-1',
+         cmd: 'restore',
+         arg: 'cp-2',
       });
       expect(
          rewritePromptBlocks([{ type: 'text', text: '/btw quick check' }], reg).localCommand

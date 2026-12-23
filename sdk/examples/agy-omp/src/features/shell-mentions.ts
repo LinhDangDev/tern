@@ -171,8 +171,40 @@ function runGitCapture(cwd: string, args: string[]): string | null {
 }
 
 /**
+ * Replaces fenced code blocks and inline code spans with same-length whitespace
+ * (keeping newlines) so smart-mention tokens inside quoted code are ignored.
+ */
+function maskCodeRegions(text: string): string {
+   const lines = text.split('\n');
+   const masked: string[] = [];
+   let fenceChar = '';
+   let fenceLen = 0;
+   for (const line of lines) {
+      if (fenceChar) {
+         masked.push(line.replace(/[^\r]/g, ' '));
+         const closeRe = new RegExp(`^\\s{0,3}${fenceChar}{${fenceLen},}\\s*$`);
+         if (closeRe.test(line)) {
+            fenceChar = '';
+            fenceLen = 0;
+         }
+         continue;
+      }
+      const open = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      if (open?.[1]) {
+         fenceChar = open[1][0]!;
+         fenceLen = open[1].length;
+         masked.push(line.replace(/[^\r]/g, ' '));
+         continue;
+      }
+      masked.push(line);
+   }
+   return masked.join('\n').replace(/(`+)([\s\S]*?)\1/g, span => span.replace(/[^\n\r]/g, ' '));
+}
+
+/**
  * Expands standalone `@diff`, `@staged`, `@log`, `@status`, and `@clipboard` tokens
- * (outside code spans and email addresses) into fenced context sections appended to the prompt.
+ * (outside code spans, fenced code blocks, and email addresses) into fenced
+ * context sections appended to the prompt.
  */
 export async function expandSmartMentions(
    text: string,
@@ -180,9 +212,10 @@ export async function expandSmartMentions(
    readClipboardFn: () => Promise<string | null> = readClipboardText
 ): Promise<{ text: string; expanded: string[] }> {
    const tokenRe = /(^|\s)@(diff|staged|log|status|clipboard)(?=$|[\s.,;:!?)\]])/gi;
+   const scanText = maskCodeRegions(text);
    const matched = new Set<string>();
    let m: RegExpExecArray | null;
-   while ((m = tokenRe.exec(text)) !== null) {
+   while ((m = tokenRe.exec(scanText)) !== null) {
       matched.add(m[2]!.toLowerCase());
    }
    if (matched.size === 0) return { text, expanded: [] };

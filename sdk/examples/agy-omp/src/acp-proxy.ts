@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { checkAgyAuthStatus, runAgyLogin, runAgyLogout } from './acp/agy-auth.ts';
 import type { AgyOrchestratorConfig } from './acp/agy-settings.ts';
 import {
+   defaultOrchestratorConfig,
    formatAgySettingsModelName,
    formatOrchestratorSummary,
    getOrchestratorWorkerCandidates,
@@ -84,6 +85,31 @@ type RpcMessage = (JsonRpcRequest | JsonRpcNotification | JsonRpcResponse) & {
    params?: Record<string, unknown>;
 };
 
+type AnnotatedContentBlock = AcpContentBlock & {
+   annotations?: { audience?: string[]; priority?: number };
+};
+
+export interface ActiveTurnStream {
+   visualStream: AcpVisualStreamTransformer;
+   lastMessageId?: string | null;
+   currentReplyBuf: string;
+   blockAnnotations?: AnnotatedContentBlock['annotations'];
+   turnStartedAt: number;
+   turnToolCalls: number;
+}
+
+interface SessionOpenParams {
+   mcpServers: unknown[];
+   additionalDirectories?: unknown[];
+   metaKey?: '_meta' | 'meta';
+   meta?: Record<string, unknown>;
+}
+
+interface ReloadOutcome {
+   ok: boolean;
+   error?: string;
+}
+
 export interface SessionTrack {
    clientSessionId: string;
    upstreamSessionId: string;
@@ -96,14 +122,61 @@ export interface SessionTrack {
    currentModeValue: string;
    registry: CommandRegistry;
    rawAcpCommands: AcpAvailableCommand[];
-   visualStream: AcpVisualStreamTransformer;
-   lastMessageId?: string | null;
+   activeTurn: ActiveTurnStream | null;
+   inFlightPrompts: Set<JsonRpcId>;
+   openParams: SessionOpenParams;
    checkpoints: CheckpointManager;
    turns: RecordedProxyTurn[];
-   currentReplyBuf: string;
-   turnStartedAt: number | null;
-   turnToolCalls: number;
    lastQuestions: InteractiveQuestion[];
+}
+
+/** Mirrors Tern's `assistant_only` (`model.rs`): audience exactly `["assistant"]`. */
+export function isAssistantOnlyContent(block: AcpContentBlock): boolean {
+   // AcpContentBlock is the wire shape; annotations is an optional ACP extension field.
+   const annotated = block as AnnotatedContentBlock;
+   const audience = annotated.annotations?.audience;
+   return Array.isArray(audience) && audience.length === 1 && audience[0] === 'assistant';
+}
+
+function extractSessionOpenParams(params: Record<string, unknown>): SessionOpenParams {
+   const out: SessionOpenParams = {
+      mcpServers: Array.isArray(params.mcpServers) ? params.mcpServers : [],
+   };
+   if (Array.isArray(params.additionalDirectories)) {
+      out.additionalDirectories = params.additionalDirectories;
+   }
+   if (params._meta && typeof params._meta === 'object' && !Array.isArray(params._meta)) {
+      out.metaKey = '_meta';
+      out.meta = params._meta as Record<string, unknown>;
+   } else if (params.meta && typeof params.meta === 'object' && !Array.isArray(params.meta)) {
+      out.metaKey = 'meta';
+      out.meta = params.meta as Record<string, unknown>;
+   }
+   return out;
+}
+
+function buildOpenRequestParams(open: SessionOpenParams): Record<string, unknown> {
+   return {
+      mcpServers: open.mcpServers,
+      ...(open.additionalDirectories ? { additionalDirectories: open.additionalDirectories } : {}),
+      ...(open.meta && open.metaKey ? { [open.metaKey]: open.meta } : {}),
+   };
+}
+
+function errorMessage(err: unknown): string {
+   if (err && typeof err === 'object' && 'message' in err) {
+      const message = err.message;
+      if (typeof message === 'string' && message) return message;
+   }
+   return err instanceof Error ? err.message : String(err);
+}
+
+function promptStopReason(result: unknown): string | undefined {
+   if (result && typeof result === 'object' && 'stopReason' in result) {
+      const stopReason = result.stopReason;
+      if (typeof stopReason === 'string') return stopReason;
+   }
+   return undefined;
 }
 
 function readProxyVisualSettings(): {
@@ -294,11 +367,11 @@ export function buildTernAvailableCommands(registry: CommandRegistry): AcpAvaila
          input: { hint: '[status]' },
       },
       {
-         name: 'logout',
+         name: 'signout',
          description: '[AGY] Sign out of Antigravity and clear saved credentials',
       },
       {
-         name: 'rewind',
+         name: 'restore',
          description: '[OMP] Restore workspace files to a pre-turn git checkpoint',
          input: { hint: '[cp-id]' },
       },
@@ -333,8 +406,8 @@ export function buildTernAvailableCommands(registry: CommandRegistry): AcpAvaila
       'skills',
       'usage',
       'login',
-      'logout',
-      'rewind',
+      'signout',
+      'restore',
       'btw',
       'export',
       'handoff',
@@ -404,7 +477,7 @@ export function rewritePromptBlocks(
       return { blocks, localShell: shellEsc };
    }
 
-   // Check proxy-local instant commands (`/orch`, `/skills`, `/rewind`, `/btw`, `/export`, `/handoff`, `/stats`, `/pick`)
+   // Check proxy-local instant commands (`/orch`, `/skills`, `/signout`, `/restore`, `/btw`, `/export`, `/handoff`, `/stats`, `/pick`)
    if (rawText.startsWith('/')) {
       const spaceIdx = rawText.search(/\s/);
       const token = (spaceIdx === -1 ? rawText.slice(1) : rawText.slice(1, spaceIdx)).toLowerCase();
@@ -422,11 +495,11 @@ export function rewritePromptBlocks(
       if (token === 'login' || token === 'signin' || token === 'auth') {
          return { blocks, localCommand: { cmd: 'login', arg } };
       }
-      if (token === 'logout' || token === 'signout') {
-         return { blocks, localCommand: { cmd: 'logout', arg } };
+      if (token === 'signout' || token === 'sign-out') {
+         return { blocks, localCommand: { cmd: 'signout', arg } };
       }
-      if (token === 'rewind' || token === 'checkpoint' || token === 'checkpoints') {
-         return { blocks, localCommand: { cmd: 'rewind', arg } };
+      if (token === 'restore' || token === 'checkpoint' || token === 'checkpoints') {
+         return { blocks, localCommand: { cmd: 'restore', arg } };
       }
       if (token === 'btw') {
          return { blocks, localCommand: { cmd: 'btw', arg } };
@@ -543,6 +616,14 @@ export class AgyAcpProxy {
    private pendingClient = new Map<JsonRpcId, PendingClientRpc>();
    private sessionsByClient = new Map<string, SessionTrack>();
    private clientIdByUpstream = new Map<string, string>();
+   /** Client request id -> upstream request id while the request is in flight. */
+   private clientRequestIds = new Map<JsonRpcId, JsonRpcId>();
+   /** Client request ids cancelled by `$/cancel_request` or `session/cancel`. */
+   private cancelledClientRequests = new Set<JsonRpcId>();
+   /** Prompt request ids in flight per client session (for `session/cancel`). */
+   private activePromptIdsBySession = new Map<string, Set<JsonRpcId>>();
+   /** Upstream session ids whose replay updates must not reach the live transcript. */
+   private replaySuppressedUpstreamIds = new Set<string>();
    private agyBinary: string;
    private agyArgs: string[];
    private skipPermissions: boolean;
@@ -552,6 +633,25 @@ export class AgyAcpProxy {
       this.agyBinary = opts.agyBinary ?? process.env.AGY_BIN ?? 'agy';
       this.agyArgs = opts.agyArgs ?? ['acp', '--process-per-session', ...process.argv.slice(2)];
       this.skipPermissions = this.agyArgs.includes('--dangerously-skip-permissions');
+   }
+
+   private readSavedModel(): string | undefined {
+      try {
+         const saved = readAgyCliSettings().model;
+         return typeof saved === 'string' && saved.trim() ? saved : undefined;
+      } catch {
+         // Unreadable settings must not break session startup or overwrite the file.
+         return undefined;
+      }
+   }
+
+   private readOrchestratorConfigSafe(): AgyOrchestratorConfig {
+      try {
+         return readOrchestratorConfig();
+      } catch {
+         // Unreadable settings keep the built-in defaults; writes stay blocked by updateAgyCliSettings.
+         return defaultOrchestratorConfig();
+      }
    }
 
    async start(): Promise<void> {
@@ -633,20 +733,38 @@ export class AgyAcpProxy {
       }
    }
 
-   private requestUpstream<T = unknown>(method: string, params?: unknown): Promise<T> {
+   private requestUpstream<T = unknown>(
+      method: string,
+      params?: unknown,
+      clientRequestId?: JsonRpcId
+   ): Promise<T> {
       const id = ++this.upstreamNextId;
-      return new Promise<T>((resolve, reject) => {
-         this.pendingUpstream.set(id, {
-            resolve: resolve as (v: unknown) => void,
-            reject,
-         });
-         this.sendToUpstream({
-            jsonrpc: '2.0',
-            id,
-            method,
-            ...(params !== undefined ? { params } : {}),
-         });
+      if (clientRequestId !== undefined) {
+         this.clientRequestIds.set(clientRequestId, id);
+      }
+      const forgetClientRequest = () => {
+         if (clientRequestId !== undefined && this.clientRequestIds.get(clientRequestId) === id) {
+            this.clientRequestIds.delete(clientRequestId);
+         }
+      };
+      const { promise, resolve, reject } = Promise.withResolvers<T>();
+      this.pendingUpstream.set(id, {
+         resolve: (value: unknown) => {
+            forgetClientRequest();
+            resolve(value as T);
+         },
+         reject: (err: { code: number; message: string; data?: unknown }) => {
+            forgetClientRequest();
+            reject(err);
+         },
       });
+      this.sendToUpstream({
+         jsonrpc: '2.0',
+         id,
+         method,
+         ...(params !== undefined ? { params } : {}),
+      });
+      return promise;
    }
 
    private requestClient<T = unknown>(
@@ -755,6 +873,30 @@ export class AgyAcpProxy {
       return this.clientIdByUpstream.get(upstreamSid) ?? upstreamSid;
    }
 
+   private cancelPromptsForSession(clientSessionId: string): void {
+      if (!clientSessionId) {
+         for (const ids of this.activePromptIdsBySession.values()) {
+            for (const id of ids) this.cancelledClientRequests.add(id);
+         }
+         return;
+      }
+      const ids = this.activePromptIdsBySession.get(clientSessionId);
+      if (!ids) return;
+      for (const id of ids) this.cancelledClientRequests.add(id);
+   }
+
+   private translateCancelParams(
+      params: Record<string, unknown> | undefined
+   ): Record<string, unknown> | null {
+      if (!params) return null;
+      const requestId = params.requestId;
+      if (typeof requestId !== 'string' && typeof requestId !== 'number') return null;
+      this.cancelledClientRequests.add(requestId);
+      const upstreamId = this.clientRequestIds.get(requestId);
+      if (upstreamId === undefined) return null;
+      return { ...params, requestId: upstreamId };
+   }
+
    private emitSessionUpdate(clientSessionId: string, update: Record<string, unknown>): void {
       this.sendToClient({
          jsonrpc: '2.0',
@@ -769,15 +911,38 @@ export class AgyAcpProxy {
    private emitVisualBlocks(
       track: SessionTrack,
       blocks: AcpContentBlock[],
-      messageId?: string | null
+      messageId?: string | null,
+      annotations?: AnnotatedContentBlock['annotations']
    ): void {
       for (const block of blocks) {
+         // ACP annotations (audience/meta) are not part of AcpContentBlock; carry them through.
+         const annotated = annotations ? { ...block, annotations } : block;
+         const content = annotated as AcpContentBlock;
          this.emitSessionUpdate(track.clientSessionId, {
             sessionUpdate: 'agent_message_chunk',
-            content: block,
+            content,
             ...(messageId !== undefined ? { messageId } : {}),
          });
       }
+   }
+
+   private createActiveTurn(track: SessionTrack): ActiveTurnStream {
+      return {
+         visualStream: new AcpVisualStreamTransformer({
+            ...readProxyVisualSettings(),
+            cwd: track.cwd,
+         }),
+         currentReplyBuf: '',
+         turnStartedAt: Date.now(),
+         turnToolCalls: 0,
+      };
+   }
+
+   private publishAvailableCommands(track: SessionTrack): void {
+      this.emitSessionUpdate(track.clientSessionId, {
+         sessionUpdate: 'available_commands_update',
+         availableCommands: buildTernAvailableCommands(track.registry),
+      });
    }
 
    private emitFormattedMarkdown(track: SessionTrack, markdown: string): void {
@@ -797,9 +962,11 @@ export class AgyAcpProxy {
    }
 
    private flushVisualStream(track: SessionTrack): void {
-      const tail = track.visualStream.flush();
+      const turn = track.activeTurn;
+      if (!turn) return;
+      const tail = turn.visualStream.flush();
       if (tail.length > 0) {
-         this.emitVisualBlocks(track, tail, track.lastMessageId);
+         this.emitVisualBlocks(track, tail, turn.lastMessageId, turn.blockAnnotations);
       }
    }
 
@@ -830,12 +997,20 @@ export class AgyAcpProxy {
       if ('method' in msg && !('id' in msg)) {
          if (msg.method === 'session/cancel') {
             const cancelSid = String(msg.params?.sessionId ?? '');
+            this.cancelPromptsForSession(cancelSid);
             for (const [id, p] of this.pendingClient) {
                if (!cancelSid || p.sessionId === cancelSid) {
                   this.pendingClient.delete(id);
                   p.reject({ code: -32800, message: 'Session cancelled' });
                }
             }
+         }
+         if (msg.method === '$/cancel_request') {
+            const translated = this.translateCancelParams(msg.params);
+            if (translated) {
+               this.sendToUpstream({ ...msg, params: translated });
+            }
+            return;
          }
          if (msg.params?.sessionId) {
             msg = {
@@ -872,6 +1047,16 @@ export class AgyAcpProxy {
             await this.handleSessionPrompt(clientId, params);
             return;
          }
+         if (method === '$/cancel_request') {
+            const translated = this.translateCancelParams(params);
+            if (!translated) {
+               this.sendToClient({ jsonrpc: '2.0', id: clientId, result: null });
+               return;
+            }
+            const result = await this.requestUpstream(method, translated, clientId);
+            this.sendToClient({ jsonrpc: '2.0', id: clientId, result });
+            return;
+         }
 
          // Default transparent passthrough with sessionId translation
          const fwdParams =
@@ -879,7 +1064,7 @@ export class AgyAcpProxy {
                ? { ...params, sessionId: this.mapClientToUpstreamSessionId(params.sessionId) }
                : params;
 
-         const result = await this.requestUpstream(method, fwdParams);
+         const result = await this.requestUpstream(method, fwdParams, clientId);
          this.sendToClient({ jsonrpc: '2.0', id: clientId, result });
       } catch (cause) {
          const err = cause as Partial<NonNullable<JsonRpcResponse['error']>> | null;
@@ -900,14 +1085,14 @@ export class AgyAcpProxy {
       params: Record<string, unknown>
    ): Promise<void> {
       const cwd = typeof params.cwd === 'string' ? params.cwd : process.cwd();
-      const res = await this.requestUpstream<AcpNewSessionResult>('session/new', params);
+      const res = await this.requestUpstream<AcpNewSessionResult>('session/new', params, clientId);
       const sid = String(res.sessionId);
 
-      const track = this.registerSession(sid, cwd, res);
+      const track = this.registerSession(sid, cwd, res, params);
 
       // Auto-apply saved default model from `~/.gemini/antigravity-cli/settings.json` (e.g. "Orchestrator (Neon)")
-      const savedModel = readAgyCliSettings().model;
-      if (typeof savedModel === 'string' && savedModel.trim()) {
+      const savedModel = this.readSavedModel();
+      if (savedModel) {
          const resolved = resolveAcpModelTarget(
             savedModel,
             track.rawConfigOptions,
@@ -922,28 +1107,34 @@ export class AgyAcpProxy {
                if (sw?.configOptions) {
                   this.updateTrackConfig(track, sw.configOptions);
                }
-               if (resolved.thoughtLevel) {
-                  const effOpt = track.rawConfigOptions.find(o => o.category === 'thought_level');
-                  if (effOpt && effOpt.currentValue !== resolved.thoughtLevel) {
-                     const effSw = await this.requestUpstream<{
-                        configOptions?: AcpConfigOption[];
-                     }>('session/set_config_option', {
-                        sessionId: sid,
-                        configId: effOpt.id,
-                        value: resolved.thoughtLevel,
-                     }).catch(() => null);
-                     if (effSw?.configOptions) {
-                        this.updateTrackConfig(track, effSw.configOptions);
-                     }
-                  }
-               }
             } catch {
                // keep server default if saved model is unavailable
             }
          }
+         // Effort is independent of the model switch: a session already on the saved
+         // model can still start at a different thinking level.
+         if (resolved.thoughtLevel) {
+            const effOpt =
+               track.rawConfigOptions.find(o => o.category === 'thought_level') ??
+               track.rawConfigOptions.find(
+                  o => /(effort|thought|reason)/i.test(o.id) && o.type === 'select'
+               );
+            if (effOpt && String(effOpt.currentValue) !== resolved.thoughtLevel) {
+               const effSw = await this.requestUpstream<{
+                  configOptions?: AcpConfigOption[];
+               }>('session/set_config_option', {
+                  sessionId: sid,
+                  configId: effOpt.id,
+                  value: resolved.thoughtLevel,
+               }).catch(() => null);
+               if (effSw?.configOptions) {
+                  this.updateTrackConfig(track, effSw.configOptions);
+               }
+            }
+         }
       }
 
-      const orch = readOrchestratorConfig();
+      const orch = this.readOrchestratorConfigSafe();
       const enriched = buildEnrichedConfigOptions(track.rawConfigOptions, track.legacyModels, orch);
 
       this.sendToClient({
@@ -955,15 +1146,11 @@ export class AgyAcpProxy {
          },
       });
 
-      // Scan local Project & OMP skills asynchronously and refresh available_commands_update
+      // Publish the proxy's own commands immediately; upstream commands merge in when advertised.
+      this.publishAvailableCommands(track);
       void scanLocalSkills(cwd).then(skills => {
          track.registry.setLocalSkills(skills);
-         if (track.rawAcpCommands.length > 0) {
-            this.emitSessionUpdate(track.clientSessionId, {
-               sessionUpdate: 'available_commands_update',
-               availableCommands: buildTernAvailableCommands(track.registry),
-            });
-         }
+         this.publishAvailableCommands(track);
       });
    }
 
@@ -973,12 +1160,16 @@ export class AgyAcpProxy {
       params: Record<string, unknown>
    ): Promise<void> {
       const cwd = typeof params.cwd === 'string' ? params.cwd : process.cwd();
-      const res = await this.requestUpstream<Partial<AcpNewSessionResult>>(method, params);
+      const res = await this.requestUpstream<Partial<AcpNewSessionResult>>(
+         method,
+         params,
+         clientId
+      );
       const sid = String(params.sessionId ?? res.sessionId);
-      const track = this.registerSession(sid, cwd, res);
+      const track = this.registerSession(sid, cwd, res, params);
       track.hasTurns = true;
 
-      const orch = readOrchestratorConfig();
+      const orch = this.readOrchestratorConfigSafe();
       const enriched = buildEnrichedConfigOptions(track.rawConfigOptions, track.legacyModels, orch);
 
       this.sendToClient({
@@ -990,21 +1181,18 @@ export class AgyAcpProxy {
          },
       });
 
+      this.publishAvailableCommands(track);
       void scanLocalSkills(cwd).then(skills => {
          track.registry.setLocalSkills(skills);
-         if (track.rawAcpCommands.length > 0) {
-            this.emitSessionUpdate(track.clientSessionId, {
-               sessionUpdate: 'available_commands_update',
-               availableCommands: buildTernAvailableCommands(track.registry),
-            });
-         }
+         this.publishAvailableCommands(track);
       });
    }
 
    private registerSession(
       sid: string,
       cwd: string,
-      res: Partial<AcpNewSessionResult>
+      res: Partial<AcpNewSessionResult>,
+      openParams?: Record<string, unknown>
    ): SessionTrack {
       const rawConfigOptions = Array.isArray(res.configOptions)
          ? (res.configOptions as AcpConfigOption[])
@@ -1014,7 +1202,6 @@ export class AgyAcpProxy {
          : [];
 
       const existing = this.sessionsByClient.get(sid);
-      const visualOpts = readProxyVisualSettings();
       const track: SessionTrack = existing ?? {
          clientSessionId: sid,
          upstreamSessionId: sid,
@@ -1027,15 +1214,24 @@ export class AgyAcpProxy {
          currentModeValue: 'default',
          registry: new CommandRegistry(),
          rawAcpCommands: [],
-         visualStream: new AcpVisualStreamTransformer({ ...visualOpts, cwd }),
+         activeTurn: null,
+         inFlightPrompts: new Set(),
+         openParams: extractSessionOpenParams(openParams ?? {}),
          checkpoints: new CheckpointManager(cwd),
          turns: [],
-         currentReplyBuf: '',
-         turnStartedAt: null,
-         turnToolCalls: 0,
          lastQuestions: [],
       };
+      if (existing && existing.cwd !== cwd) {
+         // A folder move reopens the same Tern session in a new workspace: old
+         // checkpoints belong to the old repository and must not be applied here.
+         existing.cwd = cwd;
+         existing.checkpoints = new CheckpointManager(cwd);
+         existing.activeTurn = null;
+      }
       track.cwd = cwd;
+      if (openParams) {
+         track.openParams = extractSessionOpenParams(openParams);
+      }
       if (legacyModels.length > 0) track.legacyModels = legacyModels;
       this.updateTrackConfig(track, rawConfigOptions);
 
@@ -1072,7 +1268,7 @@ export class AgyAcpProxy {
             configId === ORCH_EXECUTOR_CONFIG_ID ||
             configId === ORCH_PRESET_CONFIG_ID)
       ) {
-         const orch = readOrchestratorConfig();
+         const orch = this.readOrchestratorConfigSafe();
          let switchModelId: string | undefined;
 
          if (configId === ORCH_PLANNER_CONFIG_ID && typeof value === 'string') {
@@ -1107,7 +1303,18 @@ export class AgyAcpProxy {
             this.persistActiveModelName(track);
          }
 
-         await this.reloadWorkerTransparently(track);
+         const reload = await this.reloadWorkerTransparently(track);
+         if (!reload.ok) {
+            this.sendToClient({
+               jsonrpc: '2.0',
+               id: clientId,
+               error: {
+                  code: -32603,
+                  message: reload.error ?? 'Worker reload failed',
+               },
+            });
+            return;
+         }
 
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
@@ -1139,7 +1346,8 @@ export class AgyAcpProxy {
          {
             ...params,
             sessionId: upstreamSid,
-         }
+         },
+         clientId
       );
 
       if (track && Array.isArray(res?.configOptions)) {
@@ -1147,7 +1355,7 @@ export class AgyAcpProxy {
          if (configId === 'model' || configId === 'thought_level') {
             this.persistActiveModelName(track);
          }
-         const orch = readOrchestratorConfig();
+         const orch = this.readOrchestratorConfigSafe();
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
@@ -1183,12 +1391,22 @@ export class AgyAcpProxy {
     * Transparently retires the old `agy acp` worker and boots a fresh worker that reads
     * the updated `~/.gemini/antigravity-cli/settings.json` (`orchestrator.planner`/`executor`)
     * without breaking Tern's open session tab.
+    *
+    * Reopens the same persistent session when it has history, preserving Tern's last
+    * open parameters (MCP servers, additional directories, metadata). A failed reopen
+    * is reported instead of silently substituting a blank session, and replay updates
+    * from the internal `session/load` are not forwarded into Tern's live transcript.
     */
-   private async reloadWorkerTransparently(track: SessionTrack): Promise<boolean> {
-      if (track.busy) return false;
+   private async reloadWorkerTransparently(track: SessionTrack): Promise<ReloadOutcome> {
+      if (track.busy) {
+         return { ok: false, error: 'Session is busy; cannot reload worker right now.' };
+      }
       const oldUpstream = track.upstreamSessionId;
       const targetModel = track.currentModelValue;
       const targetMode = track.currentModeValue;
+      const targetEffortOpt = track.rawConfigOptions.find(o => o.category === 'thought_level');
+      const targetEffort = targetEffortOpt ? String(targetEffortOpt.currentValue) : undefined;
+      const openBase = buildOpenRequestParams(track.openParams);
 
       try {
          await this.requestUpstream('session/close', { sessionId: oldUpstream }).catch(() => {});
@@ -1197,17 +1415,38 @@ export class AgyAcpProxy {
          let res: Partial<AcpNewSessionResult> | null = null;
 
          if (track.hasTurns) {
-            res = await this.requestUpstream<Partial<AcpNewSessionResult>>('session/load', {
-               sessionId: oldUpstream,
-               cwd: track.cwd,
-               mcpServers: [],
-            }).catch(() => null);
-         }
-
-         if (!res) {
+            const reopenParams = { sessionId: oldUpstream, cwd: track.cwd, ...openBase };
+            let lastError = '';
+            this.replaySuppressedUpstreamIds.add(oldUpstream);
+            try {
+               try {
+                  res = await this.requestUpstream<Partial<AcpNewSessionResult>>(
+                     'session/load',
+                     reopenParams
+                  );
+               } catch (loadErr) {
+                  lastError = errorMessage(loadErr);
+                  res = await this.requestUpstream<Partial<AcpNewSessionResult>>(
+                     'session/resume',
+                     reopenParams
+                  );
+                  lastError = '';
+               }
+            } catch (resumeErr) {
+               lastError = errorMessage(resumeErr) || lastError;
+            } finally {
+               this.replaySuppressedUpstreamIds.delete(oldUpstream);
+            }
+            if (!res) {
+               return {
+                  ok: false,
+                  error: `Failed to reopen session ${oldUpstream}: ${lastError || 'unknown error'}`,
+               };
+            }
+         } else {
             res = await this.requestUpstream<AcpNewSessionResult>('session/new', {
                cwd: track.cwd,
-               mcpServers: [],
+               ...openBase,
             });
             newUpstream = String(res.sessionId);
          }
@@ -1230,6 +1469,20 @@ export class AgyAcpProxy {
             ).catch(() => null);
             if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
          }
+         if (targetEffort) {
+            const effOpt =
+               track.rawConfigOptions.find(o => o.category === 'thought_level') ??
+               track.rawConfigOptions.find(
+                  o => /(effort|thought|reason)/i.test(o.id) && o.type === 'select'
+               );
+            if (effOpt && String(effOpt.currentValue) !== targetEffort) {
+               const sw = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
+                  'session/set_config_option',
+                  { sessionId: newUpstream, configId: effOpt.id, value: targetEffort }
+               ).catch(() => null);
+               if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
+            }
+         }
          if (targetMode && targetMode !== 'default' && targetMode !== track.currentModeValue) {
             const sw = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
                'session/set_config_option',
@@ -1237,9 +1490,10 @@ export class AgyAcpProxy {
             ).catch(() => null);
             if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
          }
-         return true;
-      } catch {
-         return false;
+         this.publishAvailableCommands(track);
+         return { ok: true };
+      } catch (err) {
+         return { ok: false, error: errorMessage(err) };
       }
    }
 
@@ -1252,25 +1506,73 @@ export class AgyAcpProxy {
       const blocks = Array.isArray(params.prompt) ? (params.prompt as AcpContentBlock[]) : [];
 
       if (!track) {
-         const result = await this.requestUpstream('session/prompt', params);
+         const result = await this.requestUpstream('session/prompt', params, clientId);
          this.sendToClient({ jsonrpc: '2.0', id: clientId, result });
          return;
       }
 
-      const rewritten = rewritePromptBlocks(blocks, track.registry);
+      let activePromptIds = this.activePromptIdsBySession.get(clientSid);
+      if (!activePromptIds) {
+         activePromptIds = new Set();
+         this.activePromptIdsBySession.set(clientSid, activePromptIds);
+      }
+      activePromptIds.add(clientId);
+      const isCancelled = () => this.cancelledClientRequests.has(clientId);
+      const sendCancelled = () => {
+         this.sendToClient({
+            jsonrpc: '2.0',
+            id: clientId,
+            result: { stopReason: 'cancelled' },
+         });
+      };
 
-      // Handle local `!cmd` / `!!cmd` shell escape
-      if (rewritten.localShell) {
-         const shRes = await runLocalShell(rewritten.localShell.command, track.cwd);
-         if (rewritten.localShell.mode === 'local') {
-            const md = [
-               `**Local shell** \`!${rewritten.localShell.command}\` · exit **${shRes.exitCode}** (${shRes.durationMs}ms)`,
-               '',
-               '```text',
-               shRes.output || '(no output)',
-               '```',
-            ].join('\n');
-            this.emitFormattedMarkdown(track, md);
+      try {
+         const rewritten = rewritePromptBlocks(blocks, track.registry);
+
+         // Handle local `!cmd` / `!!cmd` shell escape
+         if (rewritten.localShell) {
+            const shRes = await runLocalShell(rewritten.localShell.command, track.cwd);
+            if (isCancelled()) {
+               sendCancelled();
+               return;
+            }
+            if (rewritten.localShell.mode === 'local') {
+               const md = [
+                  `**Local shell** \`!${rewritten.localShell.command}\` · exit **${shRes.exitCode}** (${shRes.durationMs}ms)`,
+                  '',
+                  '```text',
+                  shRes.output || '(no output)',
+                  '```',
+               ].join('\n');
+               this.emitFormattedMarkdown(track, md);
+               this.sendToClient({
+                  jsonrpc: '2.0',
+                  id: clientId,
+                  result: { stopReason: 'end_turn' },
+               });
+               return;
+            }
+            const firstTxt = rewritten.blocks.findIndex(b => b.type === 'text');
+            if (firstTxt !== -1) {
+               rewritten.blocks[firstTxt] = {
+                  type: 'text',
+                  text: `Command \`${rewritten.localShell.command}\` exited with code ${shRes.exitCode} (${shRes.durationMs}ms):\n\`\`\`text\n${shRes.output || '(no output)'}\n\`\`\``,
+               };
+            }
+         }
+
+         // Handle proxy-local instant commands (`/orch`, `/skills`, `/usage`, `/signout`, `/restore`, `/btw`, `/export`, `/handoff`, `/stats`)
+         if (rewritten.localCommand) {
+            const replyMd = await this.runLocalProxyCommand(
+               track,
+               rewritten.localCommand.cmd,
+               rewritten.localCommand.arg
+            );
+            if (isCancelled()) {
+               sendCancelled();
+               return;
+            }
+            this.emitFormattedMarkdown(track, replyMd);
             this.sendToClient({
                jsonrpc: '2.0',
                id: clientId,
@@ -1278,133 +1580,145 @@ export class AgyAcpProxy {
             });
             return;
          }
-         const firstTxt = rewritten.blocks.findIndex(b => b.type === 'text');
-         if (firstTxt !== -1) {
-            rewritten.blocks[firstTxt] = {
-               type: 'text',
-               text: `Command \`${rewritten.localShell.command}\` exited with code ${shRes.exitCode} (${shRes.durationMs}ms):\n\`\`\`text\n${shRes.output || '(no output)'}\n\`\`\``,
-            };
-         }
-      }
 
-      // Handle proxy-local instant commands (`/orch`, `/skills`, `/usage`, `/rewind`, `/btw`, `/export`, `/handoff`, `/stats`)
-      if (rewritten.localCommand) {
-         const replyMd = await this.runLocalProxyCommand(
-            track,
-            rewritten.localCommand.cmd,
-            rewritten.localCommand.arg
-         );
-         this.emitFormattedMarkdown(track, replyMd);
-         this.sendToClient({
-            jsonrpc: '2.0',
-            id: clientId,
-            result: { stopReason: 'end_turn' },
-         });
-         return;
-      }
-
-      // Expand `/pick` or `/1` against the previous pending questions if present
-      let finalBlocks = rewritten.blocks;
-      if (rewritten.pickArg !== undefined) {
-         const expandedPick = expandQuickPickCommand(rewritten.pickArg, track.lastQuestions);
-         if (expandedPick) {
-            const idx = finalBlocks.findIndex(b => b.type === 'text');
-            if (idx !== -1) {
-               finalBlocks = [...finalBlocks];
-               finalBlocks[idx] = { ...finalBlocks[idx]!, text: expandedPick };
-            }
-         }
-      }
-
-      // Expand `@diff`, `@staged`, `@log`, `@status`, `@clipboard` smart mentions
-      const txtIdx = finalBlocks.findIndex(b => b.type === 'text' && typeof b.text === 'string');
-      let displayPromptText = '';
-      if (txtIdx !== -1) {
-         displayPromptText = finalBlocks[txtIdx]!.text ?? '';
-         const mentionRes = await expandSmartMentions(displayPromptText, track.cwd);
-         if (mentionRes.text !== displayPromptText) {
-            finalBlocks = [...finalBlocks];
-            finalBlocks[txtIdx] = { ...finalBlocks[txtIdx]!, text: mentionRes.text };
-         }
-      }
-
-      await track.checkpoints.createSnapshot(displayPromptText || 'Prompt turn').catch(() => null);
-
-      let currentBlocks = finalBlocks;
-      let currentDisplayPrompt = displayPromptText;
-      let lastResult: unknown = { stopReason: 'end_turn' };
-      track.busy = true;
-      track.hasTurns = true;
-      try {
-         for (let round = 0; round < 5; round++) {
-            track.visualStream = new AcpVisualStreamTransformer({
-               ...readProxyVisualSettings(),
-               cwd: track.cwd,
-            });
-            track.lastMessageId = undefined;
-            track.currentReplyBuf = '';
-            track.turnStartedAt = Date.now();
-            track.turnToolCalls = 0;
-
-            const result = await this.requestUpstream('session/prompt', {
-               ...params,
-               sessionId: track.upstreamSessionId,
-               prompt: currentBlocks,
-            });
-            lastResult = result;
-            this.flushVisualStream(track);
-
-            const durationMs =
-               track.turnStartedAt !== null ? Math.max(0, Date.now() - track.turnStartedAt) : 0;
-            const replyText = track.currentReplyBuf;
-            if (currentDisplayPrompt || replyText) {
-               track.turns.push({
-                  prompt: currentDisplayPrompt,
-                  reply: replyText,
-                  at: track.turnStartedAt ?? Date.now(),
-                  durationMs,
-               });
-            }
-            this.stats.recordTurn({
-               sessionId: track.clientSessionId,
-               model: track.currentModelValue || 'Antigravity',
-               cwd: track.cwd,
-               durationMs,
-               charsOut: replyText.length,
-               tokPerSec:
-                  durationMs > 0 && replyText.length > 0
-                     ? replyText.length / 4 / Math.max(0.25, durationMs / 1000)
-                     : 0,
-               toolCalls: track.turnToolCalls,
-               source: 'acp-proxy',
-            });
-
-            const qs = extractInteractiveQuestions(replyText);
-            track.lastQuestions = qs;
-            if (qs.length > 0 && readProxyVisualSettings().questionPopup) {
-               const popupAnswer = await this.promptInteractiveQuestionsViaAcp(track, qs);
-               if (popupAnswer) {
-                  const quoted = popupAnswer.replace(/\n/g, '\n> ');
-                  this.emitSessionUpdate(track.clientSessionId, {
-                     sessionUpdate: 'agent_message_chunk',
-                     content: { type: 'text', text: `\n\n> **Selected:**\n> ${quoted}\n\n` },
-                  });
-                  currentBlocks = [{ type: 'text', text: popupAnswer }];
-                  currentDisplayPrompt = popupAnswer;
-                  track.lastQuestions = [];
-                  continue;
+         // Expand `/pick` or `/1` against the previous pending questions if present
+         let finalBlocks = rewritten.blocks;
+         if (rewritten.pickArg !== undefined) {
+            const expandedPick = expandQuickPickCommand(rewritten.pickArg, track.lastQuestions);
+            if (expandedPick) {
+               const idx = finalBlocks.findIndex(b => b.type === 'text');
+               if (idx !== -1) {
+                  finalBlocks = [...finalBlocks];
+                  finalBlocks[idx] = { ...finalBlocks[idx]!, text: expandedPick };
                }
             }
+         }
 
-            if (qs.length > 0) {
-               const hint =
-                  qs.length === 1
-                     ? '\n\n_Quick pick: reply with `/pick 1` or `/1`_'
-                     : `\n\n_Quick pick: reply with \`/pick ${qs.map(() => '1').join(' ')}\`_`;
-               this.emitSessionUpdate(track.clientSessionId, {
-                  sessionUpdate: 'agent_message_chunk',
-                  content: { type: 'text', text: hint },
+         // Expand `@diff`, `@staged`, `@log`, `@status`, `@clipboard` smart mentions
+         const txtIdx = finalBlocks.findIndex(b => b.type === 'text' && typeof b.text === 'string');
+         let displayPromptText = '';
+         if (txtIdx !== -1) {
+            displayPromptText = finalBlocks[txtIdx]!.text ?? '';
+            const mentionRes = await expandSmartMentions(displayPromptText, track.cwd);
+            if (mentionRes.text !== displayPromptText) {
+               finalBlocks = [...finalBlocks];
+               finalBlocks[txtIdx] = { ...finalBlocks[txtIdx]!, text: mentionRes.text };
+            }
+         }
+         if (isCancelled()) {
+            sendCancelled();
+            return;
+         }
+
+         await track.checkpoints
+            .createSnapshot(displayPromptText || 'Prompt turn')
+            .catch(() => null);
+         if (isCancelled()) {
+            sendCancelled();
+            return;
+         }
+
+         let currentBlocks = finalBlocks;
+         let currentDisplayPrompt = displayPromptText;
+         let lastResult: unknown = { stopReason: 'end_turn' };
+
+         for (let round = 0; round < 5; round++) {
+            if (isCancelled()) {
+               lastResult = { stopReason: 'cancelled' };
+               break;
+            }
+            if (!track.activeTurn) {
+               track.activeTurn = this.createActiveTurn(track);
+            }
+            track.busy = true;
+            track.hasTurns = true;
+
+            let result: unknown;
+            track.inFlightPrompts.add(clientId);
+            try {
+               result = await this.requestUpstream(
+                  'session/prompt',
+                  {
+                     ...params,
+                     sessionId: track.upstreamSessionId,
+                     prompt: currentBlocks,
+                  },
+                  clientId
+               );
+            } finally {
+               track.inFlightPrompts.delete(clientId);
+            }
+            lastResult = result;
+
+            // A steer prompt is still in flight: it owns the shared stream and will
+            // flush/finish the turn when the last overlapping prompt completes.
+            if (track.inFlightPrompts.size > 0) {
+               this.sendToClient({ jsonrpc: '2.0', id: clientId, result });
+               return;
+            }
+
+            const turn = track.activeTurn;
+            this.flushVisualStream(track);
+            track.activeTurn = null;
+            const stopReason = promptStopReason(result);
+            if (isCancelled() || stopReason === 'cancelled') {
+               track.lastQuestions = [];
+               this.sendToClient({ jsonrpc: '2.0', id: clientId, result });
+               return;
+            }
+
+            if (turn) {
+               const durationMs = Math.max(0, Date.now() - turn.turnStartedAt);
+               const replyText = turn.currentReplyBuf;
+               if (currentDisplayPrompt || replyText) {
+                  track.turns.push({
+                     prompt: currentDisplayPrompt,
+                     reply: replyText,
+                     at: turn.turnStartedAt,
+                     durationMs,
+                  });
+               }
+               this.stats.recordTurn({
+                  sessionId: track.clientSessionId,
+                  model: track.currentModelValue || 'Antigravity',
+                  cwd: track.cwd,
+                  durationMs,
+                  charsOut: replyText.length,
+                  tokPerSec:
+                     durationMs > 0 && replyText.length > 0
+                        ? replyText.length / 4 / Math.max(0.25, durationMs / 1000)
+                        : 0,
+                  toolCalls: turn.turnToolCalls,
+                  source: 'acp-proxy',
                });
+
+               const qs = extractInteractiveQuestions(replyText);
+               track.lastQuestions = qs;
+               if (qs.length > 0 && readProxyVisualSettings().questionPopup) {
+                  const popupAnswer = await this.promptInteractiveQuestionsViaAcp(track, qs);
+                  if (popupAnswer && !isCancelled()) {
+                     const quoted = popupAnswer.replace(/\n/g, '\n> ');
+                     this.emitSessionUpdate(track.clientSessionId, {
+                        sessionUpdate: 'agent_message_chunk',
+                        content: { type: 'text', text: `\n\n> **Selected:**\n> ${quoted}\n\n` },
+                     });
+                     currentBlocks = [{ type: 'text', text: popupAnswer }];
+                     currentDisplayPrompt = popupAnswer;
+                     track.lastQuestions = [];
+                     continue;
+                  }
+               }
+
+               if (qs.length > 0 && !isCancelled()) {
+                  const hint =
+                     qs.length === 1
+                        ? '\n\n_Quick pick: reply with `/pick 1` or `/1`_'
+                        : `\n\n_Quick pick: reply with \`/pick ${qs.map(() => '1').join(' ')}\`_`;
+                  this.emitSessionUpdate(track.clientSessionId, {
+                     sessionUpdate: 'agent_message_chunk',
+                     content: { type: 'text', text: hint },
+                  });
+               }
             }
 
             this.sendToClient({ jsonrpc: '2.0', id: clientId, result });
@@ -1413,11 +1727,19 @@ export class AgyAcpProxy {
 
          this.sendToClient({ jsonrpc: '2.0', id: clientId, result: lastResult });
       } catch (err) {
-         this.flushVisualStream(track);
+         if (track.inFlightPrompts.size === 0) {
+            this.flushVisualStream(track);
+            track.activeTurn = null;
+         }
          throw err;
       } finally {
-         track.busy = false;
-         track.turnStartedAt = null;
+         activePromptIds.delete(clientId);
+         if (activePromptIds.size === 0) this.activePromptIdsBySession.delete(clientSid);
+         this.cancelledClientRequests.delete(clientId);
+         if (track.inFlightPrompts.size === 0) {
+            track.busy = false;
+            track.activeTurn = null;
+         }
       }
    }
 
@@ -1450,21 +1772,21 @@ export class AgyAcpProxy {
          }
          return `**Antigravity sign-in failed.**\n\n${res.summary}\n\n_For headless/SSH flow, run \`agy-omp login --no-browser\` in a terminal._`;
       }
-      if (cmd === 'logout') {
+      if (cmd === 'signout') {
          await this.requestUpstream('logout', {}).catch(() => {});
          const res = await runAgyLogout({ binary: this.agyBinary });
          return res.ok
             ? `**Signed out of Antigravity.**\n\n${res.summary}`
             : `**Sign-out finished with warnings.**\n\n${res.summary}`;
       }
-      if (cmd === 'rewind') {
+      if (cmd === 'restore') {
          if (!arg.trim()) {
             return track.checkpoints.formatMarkdown();
          }
          const res = await track.checkpoints.rewindTo(arg);
          return res.ok
             ? `**Checkpoint restored.**\n\n${res.message}`
-            : `**Rewind failed:** ${res.message}`;
+            : `**Restore failed:** ${res.message}`;
       }
       if (cmd === 'btw') {
          if (!arg.trim()) return 'Usage: `/btw <question>`';
@@ -1506,7 +1828,7 @@ export class AgyAcpProxy {
       }
 
       // `/orch` command
-      const orch = readOrchestratorConfig();
+      const orch = this.readOrchestratorConfigSafe();
       const parts = arg.trim().split(/\s+/).filter(Boolean);
       const sub = (parts[0] ?? 'status').toLowerCase();
       const rest = parts.slice(1).join(' ').trim();
@@ -1575,7 +1897,7 @@ export class AgyAcpProxy {
          if (isPlanner) orch.planner = resolved;
          else orch.executor = resolved;
          updateAgyCliSettings({ orchestrator: orch });
-         const reloaded = await this.reloadWorkerTransparently(track);
+         const reload = await this.reloadWorkerTransparently(track);
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
@@ -1585,7 +1907,10 @@ export class AgyAcpProxy {
             sessionUpdate: 'config_option_update',
             configOptions: enriched,
          });
-         return `Updated Orchestrator **${isPlanner ? 'Planner' : 'Worker'}** → **${resolved}**.\n- Active pair: **${orch.planner}** → **${orch.executor}**\n- Worker reloaded: ${reloaded ? 'yes (active immediately)' : 'saved (will apply on next reload)'}`;
+         const reloadLine = reload.ok
+            ? 'yes (active immediately)'
+            : `failed (${reload.error ?? 'unknown error'}); saved and will apply on next reload`;
+         return `Updated Orchestrator **${isPlanner ? 'Planner' : 'Worker'}** → **${resolved}**.\n- Active pair: **${orch.planner}** → **${orch.executor}**\n- Worker reloaded: ${reloadLine}`;
       }
 
       if (sub === 'preset') {
@@ -1610,7 +1935,7 @@ export class AgyAcpProxy {
          );
          if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
          this.persistActiveModelName(track);
-         await this.reloadWorkerTransparently(track);
+         const reload = await this.reloadWorkerTransparently(track);
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
@@ -1620,14 +1945,14 @@ export class AgyAcpProxy {
             sessionUpdate: 'config_option_update',
             configOptions: enriched,
          });
-         return `Applied preset **${preset.label}**.\n- Planner: **${orch.planner}**\n- Worker: **${orch.executor}**`;
+         return `Applied preset **${preset.label}**.\n- Planner: **${orch.planner}**\n- Worker: **${orch.executor}**${reload.ok ? '' : `\n- **Worker reload failed:** ${reload.error ?? 'unknown error'}`}`;
       }
 
       if (sub === 'reload') {
-         const ok = await this.reloadWorkerTransparently(track);
-         return ok
+         const reload = await this.reloadWorkerTransparently(track);
+         return reload.ok
             ? `Reloaded ACP worker.\n- Planner: **${orch.planner}**\n- Worker: **${orch.executor}**`
-            : 'Could not reload worker right now (session busy).';
+            : `Could not reload worker: ${reload.error ?? 'unknown error'}`;
       }
 
       return `Unknown \`/orch\` subcommand \`${sub}\`. Run \`/orch\` to see usage and presets.`;
@@ -1661,6 +1986,11 @@ export class AgyAcpProxy {
       if ('method' in msg && !('id' in msg)) {
          if (msg.method === 'session/update' && msg.params?.sessionId && msg.params?.update) {
             const upstreamSid = String(msg.params.sessionId);
+            // A proxy-initiated `session/load` replays history; Tern did not ask
+            // for it, so keep it out of the live transcript.
+            if (this.replaySuppressedUpstreamIds.has(upstreamSid)) {
+               return;
+            }
             const clientSid = this.mapUpstreamToClientSessionId(upstreamSid);
             const track = this.sessionsByClient.get(clientSid);
             const update = msg.params.update as AcpSessionUpdate;
@@ -1670,10 +2000,7 @@ export class AgyAcpProxy {
                   ? (update.availableCommands as AcpAvailableCommand[])
                   : [];
                track.registry.setAcpCommands(track.rawAcpCommands);
-               this.emitSessionUpdate(clientSid, {
-                  sessionUpdate: 'available_commands_update',
-                  availableCommands: buildTernAvailableCommands(track.registry),
-               });
+               this.publishAvailableCommands(track);
                return;
             }
 
@@ -1682,7 +2009,7 @@ export class AgyAcpProxy {
                   ? (update.configOptions as AcpConfigOption[])
                   : [];
                this.updateTrackConfig(track, rawOpts);
-               const orch = readOrchestratorConfig();
+               const orch = this.readOrchestratorConfigSafe();
                this.emitSessionUpdate(clientSid, {
                   sessionUpdate: 'config_option_update',
                   configOptions: buildEnrichedConfigOptions(rawOpts, track.legacyModels, orch),
@@ -1690,22 +2017,49 @@ export class AgyAcpProxy {
                return;
             }
 
-            if (track && update.sessionUpdate === 'tool_call') {
-               track.turnToolCalls += 1;
+            if (track && update.sessionUpdate === 'tool_call' && track.activeTurn) {
+               track.activeTurn.turnToolCalls += 1;
             }
 
             if (
-               track &&
                update.sessionUpdate === 'agent_message_chunk' &&
                update.content?.type === 'text' &&
                typeof update.content.text === 'string'
             ) {
-               track.lastMessageId = update.messageId;
-               track.currentReplyBuf += update.content.text;
-               const emitted = track.visualStream.push(update.content.text);
-               if (emitted.length > 0) {
-                  this.emitVisualBlocks(track, emitted, update.messageId);
+               // AcpContentBlock omits optional ACP annotations; inspect them as wire data.
+               const annotated = update.content as AnnotatedContentBlock;
+               if (isAssistantOnlyContent(update.content)) {
+                  // Assistant-only chunks are not shown; forward untouched so Tern's
+                  // own audience filtering suppresses them, and never record or
+                  // question-detect them.
+                  this.sendToClient({
+                     ...msg,
+                     params: {
+                        ...msg.params,
+                        sessionId: clientSid,
+                     },
+                  });
+                  return;
                }
+               const turn = track?.activeTurn;
+               if (track && turn) {
+                  turn.lastMessageId = update.messageId;
+                  turn.currentReplyBuf += update.content.text;
+                  turn.blockAnnotations = annotated.annotations;
+                  const emitted = turn.visualStream.push(update.content.text);
+                  if (emitted.length > 0) {
+                     this.emitVisualBlocks(track, emitted, update.messageId, annotated.annotations);
+                  }
+                  return;
+               }
+               // No active turn owner: forward unchanged, keeping annotations intact.
+               this.sendToClient({
+                  ...msg,
+                  params: {
+                     ...msg.params,
+                     sessionId: clientSid,
+                  },
+               });
                return;
             }
 

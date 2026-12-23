@@ -109,7 +109,8 @@ export function renderTranscriptHtml(items: TranscriptItem[], meta: ExportMeta):
          const inner = segs
             .map(seg => {
                if (seg.kind === 'svg') {
-                  return `<figure class="svg-wrap"><div class="svg-tag">${escapeXml(seg.source.toUpperCase())} · ${escapeXml(seg.alt)}</div>${seg.svg}</figure>`;
+                  const dataBase64 = Buffer.from(seg.svg, 'utf8').toString('base64');
+                  return `<figure class="svg-wrap"><div class="svg-tag">${escapeXml(seg.source.toUpperCase())} · ${escapeXml(seg.alt)}</div><img src="data:image/svg+xml;base64,${dataBase64}" alt="${escapeXml(seg.alt)}" style="max-width:100%;height:auto"/></figure>`;
                }
                if (seg.kind === 'image') {
                   return `<figure class="svg-wrap"><img src="data:${seg.mimeType};base64,${seg.dataBase64}" alt="${escapeXml(seg.alt)}" style="max-width:100%;height:auto"/></figure>`;
@@ -153,7 +154,6 @@ export function renderTranscriptHtml(items: TranscriptItem[], meta: ExportMeta):
   .meta { font-size:13px; color:var(--muted); }
   button { background:var(--surface); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:6px 12px; cursor:pointer; }
   .card { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
-  .card.user { border-left:3px solid var(--accent); }
   .card header { font-size:12px; font-weight:700; color:var(--muted); margin-bottom:8px; text-transform:uppercase; letter-spacing:.04em; }
   .md-text { margin:0; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; }
   .svg-wrap { margin:12px 0; padding:12px; border:1px solid var(--border); border-radius:10px; background:rgba(128,128,128,0.04); overflow-x:auto; }

@@ -1,5 +1,6 @@
 import {
    type AgyQuotaSnapshot,
+   formatQuotaResetLabel,
    formatResetCountdown,
    selectActiveQuotaGroup,
 } from '../acp/agy-usage.ts';
@@ -943,10 +944,7 @@ function buildCompletionOverlay(
             search: 'bar',
             anchor: {
                caret: DRAFT_EDITOR_ID,
-               query: {
-                  from: comp.trigger.queryStart,
-                  to: comp.trigger.queryEnd,
-               },
+               query: [comp.trigger.queryStart, comp.trigger.queryEnd],
             },
             query: comp.trigger.query,
             noun,
@@ -1293,13 +1291,35 @@ function buildUsageOverlay(data: UsagePanelData): TspNode {
    } else if (snap?.error && snap.groups.length === 0) {
       bodyChildren.push({
          id: 'layer.usage.body.error',
-         k: 'notice',
+         k: 'col',
          p: {
             key: 'error',
-            tone: 'error',
-            title: 'Could not load quota usage',
-            body: snap.error,
+            role: 'omp.usage.error',
+            gap: 'xs',
          },
+         c: [
+            {
+               id: 'layer.usage.body.error.title',
+               k: 'text',
+               p: {
+                  key: 'title',
+                  text: 'Could not load quota usage',
+                  weight: 'medium',
+                  tone: 'error',
+               },
+            },
+            {
+               id: 'layer.usage.body.error.detail',
+               k: 'text',
+               p: {
+                  key: 'detail',
+                  role: 'omp.usage.error.detail',
+                  text: snap.error,
+                  tone: 'muted',
+                  size: 'sm',
+               },
+            },
+         ],
       });
    } else if (snap && snap.groups.length > 0) {
       const b5h = activeGroup?.buckets.find(b => b.window === '5h');
@@ -1321,7 +1341,7 @@ function buildUsageOverlay(data: UsagePanelData): TspNode {
                ? {
                     sub: formatResetCountdown(b5h.resetTime, data.now)
                        ? `resets in ${formatResetCountdown(b5h.resetTime, data.now)}`
-                       : 'Full',
+                       : formatQuotaResetLabel(b5h, data.now),
                     ...(b5h.remainingPct <= 10
                        ? { tone: 'error' }
                        : b5h.remainingPct <= 25
@@ -1337,7 +1357,7 @@ function buildUsageOverlay(data: UsagePanelData): TspNode {
                ? {
                     sub: formatResetCountdown(bWeekly.resetTime, data.now)
                        ? `resets in ${formatResetCountdown(bWeekly.resetTime, data.now)}`
-                       : 'Full',
+                       : formatQuotaResetLabel(bWeekly, data.now),
                     ...(bWeekly.remainingPct <= 10
                        ? { tone: 'error' }
                        : bWeekly.remainingPct <= 25
@@ -1383,7 +1403,7 @@ function buildUsageOverlay(data: UsagePanelData): TspNode {
 
          group.buckets.forEach((b, bIdx) => {
             const reset = formatResetCountdown(b.resetTime, data.now);
-            const resetText = reset ? `Resets in ${reset}` : 'Full';
+            const resetText = reset ? `Resets in ${reset}` : formatQuotaResetLabel(b, data.now);
             const winTitle =
                b.window === '5h' ? 'Five Hour' : b.window === 'weekly' ? 'Weekly' : b.name;
             cardChildren.push({

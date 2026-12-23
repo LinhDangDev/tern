@@ -496,8 +496,6 @@ function buildThoughtReplyNode(
            },
         };
 
-   const collapsed = thought.live ? false : true;
-
    return {
       id: replyId,
       k: 'col',
@@ -515,7 +513,7 @@ function buildThoughtReplyNode(
                key: 'th',
                role: thought.live ? 'omp.thinking.live' : 'omp.thinking',
                collapsible: true,
-               collapsed: ctx.settings.foldThinking && !thought.live ? true : collapsed,
+               collapsed: thought.live ? false : Boolean(ctx.settings.foldThinking),
                head: `${secId}.head`,
                ...(took !== undefined ? { took } : {}),
             },

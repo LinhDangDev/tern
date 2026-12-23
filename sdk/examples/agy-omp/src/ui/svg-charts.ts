@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+   existsSync,
+   mkdirSync,
+   readFileSync,
+   realpathSync,
+   rmSync,
+   statSync,
+   writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { AcpContentBlock } from '../acp/types.ts';
@@ -215,14 +223,22 @@ function resolveLocalImageEmbed(
    if (!['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'].includes(ext)) return null;
 
    const resolvedCwd = resolve(cwd);
-   const resolvedTarget = isAbsolute(cleanTarget)
+   const lexicalTarget = isAbsolute(cleanTarget)
       ? resolve(cleanTarget)
       : resolve(resolvedCwd, cleanTarget);
-   const rel = relative(resolvedCwd, resolvedTarget);
-   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
-   if (SECRET_EMBED_RE.test(resolvedTarget)) return null;
+   const lexicalRel = relative(resolvedCwd, lexicalTarget);
+   if (!lexicalRel || lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) return null;
+   if (SECRET_EMBED_RE.test(lexicalTarget)) return null;
 
    try {
+      // Follow symlinks first: containment and sensitive-path policy apply to the
+      // real target so a workspace link cannot pull an outside file into an export.
+      const realCwd = realpathSync(resolvedCwd);
+      const resolvedTarget = realpathSync(lexicalTarget);
+      const rel = relative(realCwd, resolvedTarget);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+      if (SECRET_EMBED_RE.test(resolvedTarget) || SECRET_EMBED_RE.test(rel)) return null;
+
       const st = statSync(resolvedTarget);
       if (!st.isFile() || st.size <= 0 || st.size > MAX_LOCAL_EMBED_BYTES) return null;
 
@@ -577,7 +593,7 @@ export function parseNumericCell(raw: string): ParsedNumericValue | null {
    if (/^\d+\.\d+\.\d+/.test(cleaned) || /^\d{4}-\d{2}-\d{2}/.test(cleaned)) return null;
 
    const m =
-      /^([~≈<>≤≥+-]?\s*)([$€£]?)\s*([+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)\s*([a-zA-Z%/×\u00C0-\u024F\u1E00-\u1EFF]*)\s*([+★◆•]?)$/.exec(
+      /^([~≈<>≤≥+]?\s*)([$€£]?)\s*([+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)\s*([a-zA-Z%/×\u00C0-\u024F\u1E00-\u1EFF]*)\s*([+★◆•]?)$/.exec(
          cleaned
       );
    if (!m) return null;

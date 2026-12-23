@@ -243,6 +243,15 @@ export function formatResetCountdown(resetTime: string | null, nowMs = Date.now(
    return `${totalMins}m`;
 }
 
+export function formatQuotaResetLabel(
+   bucket: Pick<AgyQuotaBucket, 'resetTime' | 'remainingPct'>,
+   nowMs = Date.now()
+): string {
+   const countdown = formatResetCountdown(bucket.resetTime, nowMs);
+   if (countdown) return countdown;
+   return bucket.remainingPct >= 100 ? 'Full' : 'Unknown';
+}
+
 export function formatQuotaSummarySeg(
    snapshot: AgyQuotaSnapshot,
    activeModel: string,
@@ -308,7 +317,7 @@ export function formatUsageMarkdown(
       const groupLabel = active && g.name === active.name ? `**${g.name}** (active)` : g.name;
       for (const b of g.buckets) {
          const winLabel = b.window === '5h' ? '5-Hour' : b.window === 'weekly' ? 'Weekly' : b.name;
-         const reset = formatResetCountdown(b.resetTime, nowMs) || 'Full';
+         const reset = formatQuotaResetLabel(b, nowMs);
          rows.push(`| ${groupLabel} | ${winLabel} | **${b.remainingPct}%** | ${reset} |`);
       }
    }

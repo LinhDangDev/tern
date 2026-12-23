@@ -146,7 +146,8 @@ describe('OMP Parity Features (Checkpoints, /btw, /export, /handoff, !cmd, @diff
          );
          expect(existsSync(htmlRes.path)).toBe(true);
          const html = readFileSync(htmlRes.path, 'utf8');
-         expect(html).toContain('<svg xmlns=');
+         expect(html).toContain('<img src="data:image/svg+xml;base64,');
+         expect(html).not.toContain('<svg xmlns=');
          expect(html).toContain('Toggle Theme');
 
          const mdRes = await exportTranscript(

@@ -78,7 +78,7 @@ What the proxy adds on top of `agy acp`:
 - **Orchestrator config dropdowns** (`Planner`, `Worker / Executor`, and `Presets`) surfaced natively in Tern's ACP UI, synced atomically with `~/.gemini/antigravity-cli/settings.json` with transparent worker reload.
 - **Default model auto-sync** on `session/new`.
 - **Clean `/` autocomplete**: deduplicates `ck:*` / `ck-*` skills, trims multi-line descriptions to single-line hints, adds `--flag` hints, and merges local skills (`~/.omp/agent/skills`, `.claude/skills`, `.agents/skills`).
-- **Commands and context**: `/orch`, `/skills`, `/usage`, `/rewind`, `/btw`, `/export`, `/handoff`, `/stats`, `/pick`, shell commands, Git and clipboard mentions, `/login`, and `/logout`.
+- **Commands and context**: `/orch`, `/skills`, `/usage`, `/restore` (`/checkpoint`), `/btw`, `/export`, `/handoff`, `/stats`, `/pick`, shell commands, Git and clipboard mentions, `/login`, and `/signout` (`/logout` and `/rewind` are Tern's own local commands and never reach the proxy).
 - **OMP Visual Rendering**: Streams fenced ` ```svg ` & ` ```mermaid ` diagrams plus automatic `autoGraph` charts (Bar, Line, Pareto Scatter) underneath numeric Markdown tables (`image/svg+xml` or PNG fallback).
 
 ### 2. Standalone OMP-style TSP UI (`agy-omp`) + Tern Launcher Plugin
@@ -122,7 +122,7 @@ You can bind any preferred shortcuts to these commands in **Settings › Keyboar
 | `/login` / `/logout` | Sign in with Google, check auth status (`/login status`), or sign out & clear saved credentials |
 | `/help` or `?` (empty prompt) | Show commands, skills & shortcuts modal (`Esc` twice clears draft, `Alt+Up` edits queued prompt) |
 | `/`, `--`, or `@` in composer | Caret-anchored inline autocomplete (`Tab` accepts ghost completion without sending, `/skill:` opens skills inline) |
-| `Ctrl+V` / `Alt+V` (or drag-drop) | Paste clipboard images, copied/dropped image files (PNG/JPEG/GIF/WebP/BMP), or auto-collapse large pastes (`Ctrl+Shift+V` pastes raw text) |
+| `Ctrl+V` / `Alt+V` (or drag-drop) | Paste clipboard images (Windows, macOS via `osascript`, Linux via `wl-paste`/`xclip`), copied/dropped image files (PNG/JPEG/GIF/WebP/BMP), or auto-collapse large pastes (`Ctrl+Shift+V` pastes raw text) |
 | `Enter` / `Ctrl+Enter` / `Esc` | Send prompt / Queue prompt after turn (`Ctrl+Q`) / Close overlay, cancel turn, or deny permission |
 
 ## Development & Tests

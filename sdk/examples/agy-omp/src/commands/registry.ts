@@ -445,6 +445,25 @@ export class CommandRegistry {
       return canonical ? this.entries.get(canonical) : undefined;
    }
 
+   /** Resolves only skill entries (never native or builtin commands). */
+   getSkillByName(nameOrAlias: string): SlashCommandEntry | undefined {
+      const clean = nameOrAlias.replace(/^\//, '').trim().toLowerCase();
+      if (!clean) return undefined;
+      const isSkill = (entry: SlashCommandEntry | undefined): entry is SlashCommandEntry =>
+         Boolean(entry && entry.category !== 'session' && entry.category !== 'antigravity');
+      const direct = this.entries.get(clean);
+      if (isSkill(direct)) return direct;
+      const canonical = this.aliasIndex.get(clean);
+      const viaAlias = canonical ? this.entries.get(canonical) : undefined;
+      if (isSkill(viaAlias)) return viaAlias;
+      return this.getSkills().find(e => {
+         if (e.name.toLowerCase() === clean) return true;
+         return e.aliases.some(
+            a => a.toLowerCase() === clean || a.toLowerCase() === `skill:${clean}`
+         );
+      });
+   }
+
    resolveCanonicalName(nameOrAlias: string): string | undefined {
       return this.getByName(nameOrAlias)?.name;
    }
@@ -753,8 +772,11 @@ export class CommandRegistry {
          const token = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
          const rest = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
 
-         const lookupName = token.toLowerCase().startsWith('skill:') ? token.slice(6) : token;
-         const entry = this.getByName(lookupName) ?? this.getByName(token);
+         const isExplicitSkill = token.toLowerCase().startsWith('skill:');
+         const lookupName = isExplicitSkill ? token.slice(6) : token;
+         const entry = isExplicitSkill
+            ? this.getSkillByName(lookupName)
+            : (this.getByName(lookupName) ?? this.getByName(token));
 
          if (entry && !entry.isBuiltin) {
             if (entry.isAcpNative) {
@@ -777,7 +799,7 @@ export class CommandRegistry {
       const normalized = trimmed.replace(
          /(^|\s)\/skill:([A-Za-z0-9_:-]+)/g,
          (full, ws, rawName) => {
-            const entry = this.getByName(rawName);
+            const entry = this.getSkillByName(rawName);
             if (!entry || entry.isBuiltin) return full;
             if (entry.isAcpNative) return `${ws}/${entry.name}`;
             if (entry.skillPath) return `${ws}skill "${entry.name}" (${entry.skillPath})`;

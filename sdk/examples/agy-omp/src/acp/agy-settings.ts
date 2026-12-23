@@ -125,28 +125,36 @@ export function normalizeRoleModelValue(
 }
 
 export function readAgyCliSettings(filePath = DEFAULT_AGY_SETTINGS_PATH): AgyCliSettings {
+   let raw: string;
    try {
-      if (!existsSync(filePath)) return {};
-      const raw = readFileSync(filePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-         return parsed as AgyCliSettings;
-      }
-      return {};
-   } catch {
-      return {};
+      raw = readFileSync(filePath, 'utf8');
+   } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return {};
+      throw err;
    }
+   const parsed = JSON.parse(raw);
+   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Invalid Antigravity CLI settings in ${filePath}: expected a JSON object.`);
+   }
+   return parsed as AgyCliSettings;
 }
 
-export function readOrchestratorConfig(
-   filePath = DEFAULT_AGY_SETTINGS_PATH
-): AgyOrchestratorConfig {
-   const settings = readAgyCliSettings(filePath);
+function orchestratorConfigFromSettings(settings: AgyCliSettings): AgyOrchestratorConfig {
    const orch = settings.orchestrator;
    return {
       planner: normalizeRoleModelValue(orch?.planner, 'Gemini 4 Neon (High)'),
       executor: normalizeRoleModelValue(orch?.executor, 'Gemini 4 Hydrogen (High)'),
    };
+}
+
+export function readOrchestratorConfig(
+   filePath = DEFAULT_AGY_SETTINGS_PATH
+): AgyOrchestratorConfig {
+   return orchestratorConfigFromSettings(readAgyCliSettings(filePath));
+}
+
+export function defaultOrchestratorConfig(): AgyOrchestratorConfig {
+   return orchestratorConfigFromSettings({});
 }
 
 /**
@@ -160,7 +168,16 @@ export function updateAgyCliSettings(
    },
    filePath = DEFAULT_AGY_SETTINGS_PATH
 ): { ok: boolean; error?: string; settings: AgyCliSettings } {
-   const current = readAgyCliSettings(filePath);
+   let current: AgyCliSettings;
+   try {
+      current = readAgyCliSettings(filePath);
+   } catch (err) {
+      return {
+         ok: false,
+         error: err instanceof Error ? err.message : String(err),
+         settings: {},
+      };
+   }
    const next: AgyCliSettings = { ...current };
 
    if (patch.model !== undefined) {
@@ -168,7 +185,7 @@ export function updateAgyCliSettings(
    }
 
    if (patch.orchestrator) {
-      const existing = readOrchestratorConfig(filePath);
+      const existing = orchestratorConfigFromSettings(current);
       next.orchestrator = {
          planner: patch.orchestrator.planner ?? existing.planner,
          executor: patch.orchestrator.executor ?? existing.executor,

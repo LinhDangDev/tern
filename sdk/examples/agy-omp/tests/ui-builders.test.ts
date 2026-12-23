@@ -199,11 +199,11 @@ describe('OMP UI Builders (Tern ACP parity)', () => {
          click: 'edit-message',
       });
 
-      // Thought section collapsed when completed
+      // Thought section follows foldThinking (SETTINGS.foldThinking is false)
       const thoughtSec = kids[2]?.c?.[0];
       expect(thoughtSec?.k).toBe('section');
       expect(thoughtSec?.p?.role).toBe('omp.thinking');
-      expect(thoughtSec?.p?.collapsed).toBe(true);
+      expect(thoughtSec?.p?.collapsed).toBe(false);
       expect(thoughtSec?.p?.took).toBe(500);
 
       // Plan todo node
@@ -877,7 +877,7 @@ describe('OMP UI Builders (Tern ACP parity)', () => {
       expect(barComplete?.p?.search).toBe('bar');
       expect(barComplete?.p?.anchor).toEqual({
          caret: DRAFT_EDITOR_ID,
-         query: { from: 1, to: 3 },
+         query: [1, 3],
       });
       expect(barComplete?.p?.scope).toBe('skills');
 

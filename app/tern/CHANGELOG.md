@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### Plugins
+
+- **Antigravity OMP example**: the opt-in `agy-omp` example includes a Luau launcher plugin with Command Palette entries for a new Antigravity (OMP UI) tab or split, including a full-permissions variant
+
 ## 1.0.2
 
 ### Breaking Changes
