@@ -33,6 +33,28 @@ With Bun's bin directory on `PATH`, this links `agy-omp` (TSP frontend) and
 `agy-acp-omp` (ACP stdio proxy). To avoid global links, use the direct proxy
 configuration below or run `bun run src/index.ts` from this directory in Tern.
 
+### Use `agy` in a Tern shell (optional)
+
+After linking this checkout with `bun link`, add the appropriate line to
+your shell startup file. Replace the example path with your Tern checkout:
+
+```powershell
+# PowerShell: $PROFILE
+. 'D:/path/to/tern/sdk/examples/agy-omp/shell/agy-omp.ps1'
+```
+
+```bash
+# Bash: ~/.bashrc
+source '/path/to/tern/sdk/examples/agy-omp/shell/agy-omp.bash'
+```
+
+Open a new pane. In a Tern shell with native surfaces enabled, `agy` opens
+the standalone UI and forwards arguments to `agy-omp`. An explicit
+`agy acp …` still starts the original Antigravity ACP server. Outside Tern,
+or with `TERN_TSP=0` at shell startup, the scripts leave `agy` unchanged.
+No executable on `PATH` is replaced. Remove the startup line and open a new
+shell to undo the integration.
+
 ### Before running
 
 Use a trusted workspace. The example can change your Antigravity CLI settings.
