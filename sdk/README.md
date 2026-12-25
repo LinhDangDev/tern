@@ -24,9 +24,11 @@ web page. Every SDK's `dashboard` example follows it.
 | Go | [`go/tern/`](go/tern) | `github.com/stencil-hq/tern/sdk/go/tern` |
 | TypeScript | [`typescript/`](typescript) | `@stencil-hq/tern` |
 
-The optional [Antigravity example](examples/agy-omp/) shows two ways to
-connect an agent: pass ACP messages to Tern's chat over stdio or draw a
-standalone chat over TSP. It includes a Luau launcher and runs with Bun.
+The optional [Antigravity example](examples/agy-chat/) is a small chat over
+`agy acp` built with the TypeScript SDK: it spawns the agent, answers its
+permission requests and draws the transcript with Tern's native kinds. A
+fuller OMP-style frontend lives in
+[LinhDangDev/agy-omp](https://github.com/LinhDangDev/agy-omp).
 
 ## Plugins
 

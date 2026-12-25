@@ -29,6 +29,7 @@ versions (`src/changelog.rs`).
 - **What's New for agents**: after Claude Code, Codex, Copilot, Antigravity or Mistral Vibe updates, a new chat shows its release notes once; `/changelog` shows them any time
 - **Usage widgets** show limits from agent chats and from omp on connected hosts, including in the browser
 - omp's `/login` and `/model` pickers show Neuralwatt's logo
+- The TypeScript SDK ships a small Antigravity chat example over `agy acp`
 
 #### Tabs
 
