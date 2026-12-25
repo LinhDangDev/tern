@@ -231,7 +231,7 @@ export function rising(seq: readonly number[]): number[] {
       tails[lo] = i;
    });
    const out: number[] = [];
-   let cur: number | undefined = tails[tails.length - 1];
+   let cur = tails[tails.length - 1];
    while (cur !== undefined) {
       out.push(cur);
       cur = prev[cur];
