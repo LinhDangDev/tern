@@ -1150,6 +1150,12 @@ fn bar_need(ui: &Document, bar: NodeId) -> f32 {
 }
 
 impl PickerState {
+	/// Sheets and inline bars handle each tap themselves. The hub normally
+	/// clicks like a desktop, unless the program asks for selection only.
+	fn handles_taps(&self) -> bool {
+		self.select_only || self.tap || self.phone.as_ref().is_some_and(|ph| !ph.hub)
+	}
+
 	/// Index of the selected entry.
 	fn selected_index(&self) -> Option<usize> {
 		let sel = self.selected.as_deref()?;
@@ -2265,10 +2271,9 @@ fn build(cx: &mut Cx<'_>, node: &Node, root: NodeId) -> Dom {
 			return;
 		}
 		e.stop();
-		// A double click must not override a phone's select-only policy
-		// or repeat an activation the preceding click already sent.
+		// DblClick follows Click. A phone already handled both taps.
 		if picker_state(st, &id)
-			.is_some_and(|ps| ps.select_only || ps.clicked.as_deref() == Some(v.as_str()))
+			.is_some_and(|ps| ps.handles_taps() || ps.clicked.as_deref() == Some(v.as_str()))
 		{
 			return;
 		}
@@ -2385,9 +2390,7 @@ fn click(st: &mut State, ui: &mut Document, e: &mut Event, id: &str, root: NodeI
 			let Some(ps) = picker_state(st, id) else {
 				return;
 			};
-			// Sheets and inline bars share the policy. The hub normally
-			// clicks like a desktop; an explicit select-only tap wins there too.
-			if !off && (ps.select_only || ps.tap || ps.phone.as_ref().is_some_and(|ph| !ph.hub)) {
+			if !off && ps.handles_taps() {
 				let select_only = ps.select_only;
 				let opened = !select_only
 					&& ps

@@ -8531,6 +8531,7 @@ dependencies = [
  "stencil-ui",
  "thiserror 2.0.21",
  "tracing",
+ "unicode-bidi",
  "web-time",
  "xutf",
 ]
@@ -9963,7 +9964,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
  "xutf",
 ]
 
@@ -10049,6 +10049,7 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "stencil-i18n",
+ "stencil-os",
  "windows-sys 0.61.2",
 ]
 
@@ -10179,7 +10180,7 @@ dependencies = [
 
 [[package]]
 name = "tern-sdk"
-version = "1.0.2"
+version = "1.0.4"
 dependencies = [
  "base64 0.23.1",
  "libc",

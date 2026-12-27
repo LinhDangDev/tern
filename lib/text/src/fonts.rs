@@ -488,7 +488,7 @@ impl Face {
 			let range = |tag| {
 				axes
 					.get_by_tag(tag)
-					.map(|axis| (axis.min_value(), axis.max_value()))
+					.and_then(|axis| normalize_axis_bounds(axis.min_value(), axis.max_value()))
 			};
 			let has_color = has_color_tables(&font);
 			let width_class = font.os2().map_or(5, |os2| os2.us_width_class());
@@ -497,9 +497,15 @@ impl Face {
 				upem.max(1.0),
 				range(WGHT),
 				font.fvar().ok().and_then(width_axis_range),
-				axes
-					.get_by_tag(OPSZ)
-					.map(|axis| (axis.min_value(), axis.default_value(), axis.max_value())),
+				axes.get_by_tag(OPSZ).and_then(|axis| {
+					let (lo, hi) = normalize_axis_bounds(axis.min_value(), axis.max_value())?;
+					let default = if axis.default_value().is_finite() {
+						axis.default_value().clamp(lo, hi)
+					} else {
+						lo
+					};
+					Some((lo, default, hi))
+				}),
 				range(SLNT),
 				range(ITAL),
 				font.attributes().weight.value(),
@@ -1175,6 +1181,8 @@ pub struct FontSystem {
 	pub(crate) ink_rows:      HashMap<(u32, u16), crate::raster::InkRows>,
 	/// Shaping results and reusable buffers.
 	pub(crate) shaping:       ShapeCache,
+	/// Buffer a paragraph's glyphs are placed in before it takes its copy.
+	pub(crate) placed:        Vec<crate::layout::PlacedGlyph>,
 	/// The registration calls that succeeded, in order
 	/// ([`FontSystem::registrations`]).
 	pub(crate) registrations: Vec<Registration>,
@@ -1230,6 +1238,7 @@ impl FontSystem {
 			inks: HashMap::default(),
 			ink_rows: HashMap::default(),
 			shaping: ShapeCache::default(),
+			placed: Vec::new(),
 			registrations: Vec::new(),
 			derived: HashMap::default(),
 			#[cfg(coretext)]
@@ -2491,8 +2500,10 @@ impl FontSystem {
 		let wght = f.wght.map(|(lo, hi)| {
 			let w = if f.apple_ui {
 				apple_wght(weight)
+			} else if let Some((w_lo, w_hi)) = normalize_axis_bounds(f.weight.0, f.weight.1) {
+				weight.clamp(w_lo, w_hi)
 			} else {
-				weight.clamp(f.weight.0, f.weight.1)
+				weight
 			};
 			w.clamp(lo, hi)
 		});
@@ -2544,7 +2555,10 @@ impl FontSystem {
 				let Some(axis) = axes.get_by_tag(tag) else {
 					continue;
 				};
-				let value = value.clamp(axis.min_value(), axis.max_value());
+				let Some((lo, hi)) = normalize_axis_bounds(axis.min_value(), axis.max_value()) else {
+					continue;
+				};
+				let value = value.clamp(lo, hi);
 				if let Some((_, current)) = variations.iter_mut().find(|(axis, _)| *axis == tag) {
 					*current = value;
 				} else {
@@ -2798,6 +2812,15 @@ pub struct FaceStyle {
 	pub italic: bool,
 }
 
+/// Normalizes an axis bound pair to `(lo, hi)` with `lo <= hi`, rejecting
+/// non-finite bounds so downstream `f32::clamp` calls never panic.
+fn normalize_axis_bounds(min: f32, max: f32) -> Option<(f32, f32)> {
+	if !min.is_finite() || !max.is_finite() {
+		return None;
+	}
+	Some((min.min(max), min.max(max)))
+}
+
 /// The design-space width interval an installed variable face can serve.
 pub fn width_axis_range(fvar: Fvar<'_>) -> Option<(f32, f32)> {
 	let axis = fvar
@@ -2805,7 +2828,7 @@ pub fn width_axis_range(fvar: Fvar<'_>) -> Option<(f32, f32)> {
 		.ok()?
 		.iter()
 		.find(|axis| axis.axis_tag() == WDTH)?;
-	Some((axis.min_value().to_f64() as f32, axis.max_value().to_f64() as f32))
+	normalize_axis_bounds(axis.min_value().to_f64() as f32, axis.max_value().to_f64() as f32)
 }
 
 /// Converts `OS/2` width classes to CSS width percentages.
@@ -2849,6 +2872,7 @@ pub fn match_face<T>(
 
 /// CSS Fonts 4 §5.2 width preference: direction followed by distance.
 fn width_distance((lo, hi): (f32, f32), width: f32) -> (bool, f32) {
+	let (lo, hi) = normalize_axis_bounds(lo, hi).unwrap_or((100.0, 100.0));
 	let candidate = width.clamp(lo, hi);
 	(
 		(width <= 100.0 && candidate > width) || (width > 100.0 && candidate < width),

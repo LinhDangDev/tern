@@ -790,13 +790,20 @@ impl Screen {
 	#[must_use]
 	pub fn with_config(cols: u16, rows: u16, config: Config) -> Self {
 		let (cols, rows) = (usize::from(cols.max(1)), usize::from(rows.max(1)));
+		Self::with_grid(blank_grid(cols, rows), cols, config)
+	}
+
+	/// A screen showing `grid` (at least one line, each `cols` wide) using
+	/// `config`.
+	fn with_grid(grid: VecDeque<Line>, cols: usize, config: Config) -> Self {
+		let rows = grid.len();
 		let clipboard = Clipboard::new(config.clipboard);
 		let surfaces = Surfaces::new(config.surfaces, config.surface_budget);
 		Self {
 			parser: Parser::new(),
 			cols,
 			rows,
-			grid: blank_grid(cols, rows),
+			grid,
 			cursor: Cursor::default(),
 			modes: Modes::default(),
 			selection: SelectionState::None,
@@ -1133,9 +1140,9 @@ impl Screen {
 	/// Changes each time the scrollback's lines may have taken other
 	/// absolute numbers ([`Screen::lines_pushed`] counts them): a resize
 	/// rewrapping them, the newest taken back into the grid, long output
-	/// folded or unfolded, older lines put above them. Lines scrolling in and
-	/// the scrollback limit dropping the oldest leave it, as they leave every
-	/// kept line its number.
+	/// folded or unfolded, older lines put above them. So does giving their
+	/// hyperlinks other ids. Lines scrolling in and the scrollback limit
+	/// dropping the oldest leave it, as they leave every kept line its number.
 	#[must_use]
 	pub const fn history_generation(&self) -> u64 {
 		self.scroll.renumbered
@@ -1195,6 +1202,20 @@ impl Screen {
 				self.scroll.marker.as_ref(),
 				self.abs_of_range(row),
 			)
+		})
+	}
+
+	/// Whether range row `row` has any multicell origin taller than one row.
+	#[must_use]
+	pub fn has_tall_multicell_at_range(&self, row: i64) -> bool {
+		if !self.scroll.blocks || (self.alt_screen() && row < 0) {
+			return false;
+		}
+		self.line_at_range(row).is_some_and(|line| {
+			line.cells().iter().any(|c| {
+				c.multicell()
+					.is_some_and(|b| b.is_origin() && b.cells_high() > 1)
+			})
 		})
 	}
 
@@ -1324,6 +1345,7 @@ impl Screen {
 						&& run.link == cell.link()
 						&& run.mark == mark
 						&& run.selected == selected
+						&& usize::from(run.col + run.cols) == col
 						&& run.multicell.is_none()
 						&& cell.multicell().is_none() =>
 				{

@@ -143,6 +143,7 @@ export const TERMINAL_FEATURES = [
    'flow',
    'font',
    'pace',
+   'annotate',
    'window',
    'picker-tap',
    'inline',
@@ -335,31 +336,62 @@ export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
    return out;
 }
 
-/** One APC string: `ESC _ tsp;<verb>;<params>;<body> ESC \`. */
-function apc(verb: string, params: readonly Param[], body: Uint8Array): Uint8Array {
-   let head = `${verb};`;
-   for (const [key, value] of params) head += `${key}=${value};`;
-   return concatBytes([APC_START, encoder.encode(head), body, ST]);
+/**
+ * `verb` as framed. Throws a `RangeError` for a byte the framing does not allow:
+ * an ESC there or in a parameter would end the message early and leave the rest
+ * to the terminal as escape sequences.
+ */
+function encodeVerb(verb: string): Uint8Array {
+   const bytes = encoder.encode(verb);
+   if (bytes.length === 0 || !bytes.every(valueByte)) {
+      throw new RangeError(`invalid verb ${JSON.stringify(verb)}`);
+   }
+   return encoder.encode(`${verb};`);
 }
 
-/** Frames `body` as one message of `verb`, chunked when it is over the limit. */
+/** `params` as framed; throws a `RangeError` as {@link encodeVerb} does. */
+function encodeParams(params: readonly Param[]): Uint8Array {
+   let head = '';
+   for (const [key, value] of params) {
+      if (
+         key === '' ||
+         !encoder.encode(key).every(keyByte) ||
+         !encoder.encode(value).every(valueByte)
+      ) {
+         throw new RangeError(
+            `invalid parameter ${JSON.stringify(key)}=${JSON.stringify(value)}: a value is printable ASCII without spaces or ';'`
+         );
+      }
+      head += `${key}=${value};`;
+   }
+   return encoder.encode(head);
+}
+
+/**
+ * Frames `body` as one message of `verb`, chunked when it is over the limit.
+ * Throws a `RangeError` when the verb, a parameter or the chunk id holds a byte
+ * that the framing does not allow.
+ */
 export function encodeMessage(
    verb: string,
    body: string | Uint8Array,
    options: EncodeOptions = {}
 ): Uint8Array {
    const bytes = typeof body === 'string' ? encoder.encode(body) : body;
-   const params = options.params ?? [];
    const limit = options.limit ?? DEFAULT_APC;
-   if (bytes.length <= limit) return apc(verb, params, bytes);
+   // One APC string: `ESC _ tsp;<verb>;<params>;<body> ESC \`.
+   const start = concatBytes([APC_START, encodeVerb(verb)]);
+   const head = encodeParams(options.params ?? []);
+   if (bytes.length <= limit) return concatBytes([start, head, bytes, ST]);
    const id = options.chunk ? options.chunk() : '0';
+   const last = encodeParams([['c', id]]);
+   const more = concatBytes([last, encodeParams([['m', '1']])]);
    const pieces = chunks(bytes, limit);
    const out: Uint8Array[] = [];
    pieces.forEach((piece, i) => {
-      const last = i === pieces.length - 1;
-      const head: Param[] = i === 0 ? [...params, ['c', id]] : [['c', id]];
-      if (!last) head.push(['m', '1']);
-      out.push(apc(verb, head, piece));
+      out.push(start);
+      if (i === 0) out.push(head);
+      out.push(i === pieces.length - 1 ? last : more, piece, ST);
    });
    return concatBytes(out);
 }
@@ -386,7 +418,10 @@ export function blobId(bytes: Uint8Array): string {
    return createHash('sha256').update(bytes).digest('hex');
 }
 
-/** Encodes a blob (`b`); throws a `RangeError` for more than 16 MiB. */
+/**
+ * Encodes a blob (`b`); throws a `RangeError` for more than 16 MiB, or a `mime`
+ * that is not printable ASCII without spaces or `;`.
+ */
 export function encodeBlob(
    bytes: Uint8Array,
    mime?: string,

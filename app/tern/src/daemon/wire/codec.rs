@@ -6,7 +6,7 @@ impl From<&Request> for pb::Request {
 	fn from(request: &Request) -> Self {
 		use request::Kind;
 		let kind = match request {
-			Request::Hello { version, identity, kind, window, fresh, every } => {
+			Request::Hello { version, identity, kind, window, fresh, every, native } => {
 				Kind::Hello(request::Hello {
 					version:  *version,
 					identity: identity.as_ref().map(pb::Identity::from),
@@ -14,6 +14,7 @@ impl From<&Request> for pb::Request {
 					window:   window.clone(),
 					fresh:    *fresh,
 					every:    *every,
+					native:   *native,
 				})
 			},
 			Request::Spawn(spawn) => Kind::Spawn(pb::Spawn::from(spawn)),
@@ -46,6 +47,7 @@ impl From<&Request> for pb::Request {
 			Request::CloseWindow => Kind::CloseWindow(request::CloseWindow {}),
 			Request::FollowViewers => Kind::FollowViewers(request::FollowViewers {}),
 			Request::Viewed => Kind::Viewed(request::Viewed {}),
+			Request::SessionEnv(vars) => Kind::SessionEnv(request::SessionEnv { vars: vars.clone() }),
 			Request::ListDir { id, path, depth, dirs_only } => {
 				let (depth, hidden) = match *depth {
 					Depth::Tree => (request::Depth::Tree, false),
@@ -268,8 +270,8 @@ impl From<&Request> for pb::Request {
 				Kind::Blobs(request::Blobs { pane: *pane, ids: ids.clone() })
 			},
 			&Request::Sync { pane, epoch, have } => Kind::Sync(request::Sync { pane, epoch, have }),
-			&Request::HistoryPage { pane, before, max, generation } => {
-				Kind::HistoryPage(request::HistoryPage { pane, before, max, generation })
+			&Request::HistoryPage { pane, before, max, generation, request } => {
+				Kind::HistoryPage(request::HistoryPage { pane, before, max, generation, request })
 			},
 			Request::Shown { panes } => Kind::Shown(request::Shown { panes: panes.clone() }),
 			&Request::Checkout { pane, shown } => Kind::Checkout(request::Checkout { pane, shown }),
@@ -288,6 +290,9 @@ impl From<&Request> for pb::Request {
 				Kind::PushRevoke(request::PushRevoke { grant: grant.clone() })
 			},
 			&Request::Presence { active } => Kind::Presence(request::Presence { active }),
+			Request::ActFor { identity } => {
+				Kind::ActFor(request::ActFor { identity: Some(pb::Identity::from(identity)) })
+			},
 			Request::SharedHosts => Kind::SharedHosts(request::SharedHosts {}),
 			Request::WidgetAction { plugin, widget, row, act, value } => {
 				Kind::WidgetAction(request::WidgetAction {
@@ -356,6 +361,7 @@ impl TryFrom<pb::Request> for Request {
 				window:   m.window,
 				fresh:    m.fresh,
 				every:    m.every,
+				native:   m.native,
 			},
 			Kind::Spawn(m) => Self::Spawn(m.try_into()?),
 			Kind::RestartPane(m) => Self::RestartPane {
@@ -381,6 +387,7 @@ impl TryFrom<pb::Request> for Request {
 			Kind::CloseWindow(_) => Self::CloseWindow,
 			Kind::FollowViewers(_) => Self::FollowViewers,
 			Kind::Viewed(_) => Self::Viewed,
+			Kind::SessionEnv(m) => Self::SessionEnv(m.vars),
 			Kind::ListDir(m) => Self::ListDir {
 				id:        m.id,
 				path:      m.path,
@@ -563,6 +570,7 @@ impl TryFrom<pb::Request> for Request {
 				before:     m.before,
 				max:        m.max,
 				generation: m.generation,
+				request:    m.request,
 			},
 			Kind::Shown(m) => Self::Shown { panes: m.panes },
 			Kind::Checkout(m) => Self::Checkout { pane: m.pane, shown: m.shown },
@@ -574,6 +582,7 @@ impl TryFrom<pb::Request> for Request {
 				grant: m.grant.ok_or(DecodeError::Malformed)?.try_into()?,
 			},
 			Kind::PushRevoke(m) => Self::PushRevoke { grant: m.grant },
+			Kind::ActFor(m) => Self::ActFor { identity: identity_of(m.identity)? },
 			Kind::Presence(m) => Self::Presence { active: m.active },
 			Kind::SharedHosts(_) => Self::SharedHosts,
 			Kind::WidgetAction(m) => Self::WidgetAction {
@@ -704,7 +713,7 @@ impl From<&Reply> for pb::Reply {
 					restart_id: *restart_id,
 				})
 			},
-			Reply::History { pane, cols, bytes, top, more, generation } => {
+			Reply::History { pane, cols, bytes, top, more, generation, request } => {
 				Kind::History(reply::History {
 					pane:       *pane,
 					cols:       u32::from(*cols),
@@ -712,6 +721,7 @@ impl From<&Reply> for pb::Reply {
 					top:        *top,
 					more:       *more,
 					generation: *generation,
+					request:    *request,
 				})
 			},
 			Reply::Output { pane, bytes, seq, credit } => Kind::Output(reply::Output {
@@ -1051,6 +1061,7 @@ impl TryFrom<pb::Reply> for Reply {
 				top:        m.top,
 				more:       m.more,
 				generation: m.generation,
+				request:    m.request,
 			},
 			Kind::Output(m) if m.checkpoint_part => {
 				Self::CheckpointPart { pane: m.pane, bytes: m.bytes }

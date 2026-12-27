@@ -55,6 +55,37 @@ def test_oversized_blob_is_refused() -> None:
     assert wire.blob_id(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
+BAD_VALUES = [
+    "image/png\x1b\\\x1b]52;c;ZGF0YQ==\x07", "text/plain; charset=utf-8", "a;b", "a b", "a\nb", "a\x7f", "é",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", BAD_VALUES)
+def test_bytes_that_break_the_framing_are_refused(bad: str) -> None:
+    with pytest.raises(ValueError):
+        wire.blob(b"hi", bad)
+    with pytest.raises(ValueError):
+        wire.encode("b", b"", [("mime", bad)])
+    with pytest.raises(ValueError):
+        wire.encode(bad, b"")
+    with pytest.raises(ValueError):
+        wire.encode("f", b"0123456789", limit=5, chunk=bad)
+
+
+@pytest.mark.parametrize("key", ["", "a=b", "a.b", "a\x1b"])
+def test_bad_parameter_keys_are_refused(key: str) -> None:
+    with pytest.raises(ValueError):
+        wire.encode("b", b"", [(key, "v")])
+
+
+def test_encoded_parameters_are_read_back() -> None:
+    params = (("mime", "image/svg+xml"), ("x-1_Y", "a=b"), ("empty", ""))
+    out = wire.encode("b", b"aGk=", params)
+    assert wire.split(out.removeprefix(b"\x1b_tsp;").removesuffix(b"\x1b\\")) == wire.Message("b", params, b"aGk=")
+    with pytest.raises(ValueError):
+        wire.encode("", b"")
+
+
 def test_events_are_typed_and_tolerate_bad_fields() -> None:
     e = wire.decode_event(
         {"ev": "action", "sf": "s1", "id": "go", "act": "sort", "value": "name", "mods": ["shift", 3]}

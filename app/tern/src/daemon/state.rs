@@ -1159,12 +1159,7 @@ pub(super) fn restartable(line: &str) -> bool {
 /// where a pipe has no directory, `<pipe name>.state` in the state
 /// directory).
 pub(super) fn path(socket: &Path) -> Option<PathBuf> {
-	let unset = |key: &str| {
-		(key != super::SOCKET_ENV)
-			.then(|| std::env::var_os(key))
-			.flatten()
-	};
-	let own = super::socket_path_in(Env::new(&unset));
+	let own = super::default_socket_path_in(Env::current());
 	if own.as_deref() == Some(socket) {
 		return state_dir().map(|dir| dir.join(FILE));
 	}
@@ -1247,7 +1242,16 @@ pub(super) fn hold(marker: &Path) -> io::Result<()> {
 
 /// Whether the held marker `marker` is there.
 pub(super) fn is_held(marker: &Path) -> bool {
-	marker.exists()
+	check_held(marker).unwrap_or(false)
+}
+
+/// A remote login must distinguish a missing marker from a failed lookup.
+pub(super) fn check_held(marker: &Path) -> io::Result<bool> {
+	match std::fs::symlink_metadata(marker) {
+		Ok(_) => Ok(true),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+		Err(error) => Err(error),
+	}
 }
 
 /// Removes the held marker `marker`, if it is there.
@@ -1652,7 +1656,9 @@ impl Store {
 		}
 	}
 
-	/// Waits for the last write.
+	/// Waits for the last write. The writer the next save starts knows none
+	/// of the panes saved before: each is saved whole again, or leaves the
+	/// state file.
 	pub(super) fn close(&mut self) {
 		self.tx = None;
 		if let Some(thread) = self.thread.take()

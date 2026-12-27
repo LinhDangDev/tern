@@ -306,6 +306,30 @@ fn a_hello_nobody_takes_is_silent() {
 	assert!(matches!(ConnectError::from(error), ConnectError::Silent));
 }
 
+/// A daemon saving its state holds its lock and may still accept: the
+/// wait for it to go asks the lock first, so it makes no connection for
+/// the daemon to take as a window and detach while it stops.
+#[cfg(unix)]
+#[test]
+fn waiting_for_a_stopping_daemon_connects_to_nothing_while_it_holds_its_lock() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = super::super::private_socket(dir.path());
+	let lock = std::fs::File::create(transport::lock_path(&socket)).expect("lock file");
+	lock.try_lock().expect("claims the socket");
+	let wait = Duration::from_millis(20);
+	assert!(!gone_within(&socket, wait), "claimed but not listening yet");
+
+	let listener = std::os::unix::net::UnixListener::bind(&socket).expect("listens");
+	listener.set_nonblocking(true).expect("nonblocking");
+	assert!(!gone_within(&socket, wait), "it holds its lock");
+	let error = listener.accept().expect_err("nothing connected to it");
+	assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+	drop(listener);
+	drop(lock);
+	assert!(gone_within(&socket, Duration::from_secs(1)), "the lock and the socket are free");
+}
+
 /// Why [`Refusing`] cannot become another build in place.
 #[cfg(unix)]
 const NO_HANDOFF: &str = "cannot write the handoff file";
@@ -627,6 +651,41 @@ fn sqlite_sent(
 /// A SQLite reply for session 1.
 fn sqlite_reply(reply: &crate::daemon::sqlite::SqliteReply) -> Reply {
 	Reply::Sqlite { id: 1, json: serde_json::to_string(reply).unwrap() }
+}
+
+#[cfg(native)]
+#[test]
+fn a_directory_wait_keeps_partial_batches_until_completion_or_disconnect() {
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	let client = Client::from_shared(Arc::clone(&shared));
+	let list = || client.list_dir("/home", Depth::Children { hidden: true }, false);
+	let listing = list();
+	let [Request::ListDir { id, .. }] = drain(&sent)[..] else {
+		panic!("expected a directory request");
+	};
+	let batch = |name: &str, done| Reply::Dir {
+		id,
+		root: String::from("/home"),
+		entries: vec![Entry { rel: name.to_owned(), dir: false }],
+		done,
+		error: None,
+	};
+	shared.apply(batch("first", false));
+	assert!(listing.wait(Duration::ZERO).is_none());
+	shared.apply(batch("second", true));
+	let entries = listing.wait(Duration::ZERO).expect("already complete");
+	assert_eq!(entries.iter().map(|e| e.rel.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+
+	let interrupted = list();
+	shared.end_pending("offline");
+	assert!(
+		interrupted
+			.wait(Duration::ZERO)
+			.expect("connection ended")
+			.is_empty()
+	);
+	assert_eq!(interrupted.error().as_deref(), Some("offline"));
 }
 
 /// A client at the SQLite level recording what it sends.
@@ -1777,12 +1836,18 @@ const fn synced(pane: u64, seq: u64, lines: u64) -> Reply {
 	Reply::Synced { pane, seq, lines, replayed: false, gone: false, generation: 0, child_pid: None }
 }
 
-const fn page(pane: u64, before: u64) -> Request {
-	Request::HistoryPage { pane, before, max: pull::PAGE, generation: 0 }
+const fn page(pane: u64, before: u64, request: u64) -> Request {
+	Request::HistoryPage { pane, before, max: pull::PAGE, generation: 0, request }
 }
 
+/// A page from a daemon that names no request.
 const fn history(pane: u64, top: u64, more: bool) -> Reply {
-	Reply::History { pane, cols: 80, bytes: Bytes::new(), top, more, generation: 0 }
+	answer(pane, top, more, 0)
+}
+
+/// The page answering `request`.
+const fn answer(pane: u64, top: u64, more: bool, request: u64) -> Reply {
+	Reply::History { pane, cols: 80, bytes: Bytes::new(), top, more, generation: 0, request }
 }
 
 /// The window's screens come in its order, two in flight: nothing
@@ -2313,7 +2378,7 @@ fn scrollback_pages_come_as_the_window_needs_them() {
 	client.shared.apply(synced(2, 0, 500));
 	assert_eq!(drain(&sent), [sync(3, 7, None)], "pane 2 is out of sight: its page waits");
 	client.shared.apply(synced(1, 0, 1000));
-	assert_eq!(drain(&sent), [page(1, 1000)], "the shown pane's first page at once");
+	assert_eq!(drain(&sent), [page(1, 1000, 1)], "the shown pane's first page at once");
 	client.shared.apply(synced(3, 0, 0));
 	assert_eq!(drain(&sent), none(), "one page at a time");
 	client.shared.apply(history(1, 900, true));
@@ -2323,16 +2388,66 @@ fn scrollback_pages_come_as_the_window_needs_them() {
 			.iter()
 			.any(|u| matches!(u, Update::History { pane: 1, .. }))
 	);
-	assert_eq!(drain(&sent), [page(2, 500)], "every screen came: the others' first pages");
+	assert_eq!(drain(&sent), [page(2, 500, 2)], "every screen came: the others' first pages");
 	client.shared.apply(history(2, 0, false));
 	assert_eq!(drain(&sent), none(), "pane 3 has no scrollback, pane 1's older pages wait");
 	client.want_history(1);
 	client.want_history(1);
-	assert_eq!(drain(&sent), [page(1, 900)], "from where the last page started");
+	assert_eq!(drain(&sent), [page(1, 900, 3)], "from where the last page started");
 	client.shared.apply(history(1, 800, false));
 	client.want_history(1);
 	client.want_history(2);
 	assert_eq!(drain(&sent), none(), "nothing older remains");
+}
+
+/// Scrollback travels on its own stream to a remote window, so a page can
+/// come after a screen the daemon sent later: a restarted pane's, or the
+/// same program's again. It must neither reach that screen nor pass for
+/// the page asked of it.
+#[test]
+fn a_page_asked_before_the_latest_screen_is_dropped() {
+	let (client, sent) = recording(wire::VERSION, None);
+	client.prioritize(&[1], 1);
+	client
+		.shared
+		.apply(Reply::Panes { epoch: 7, panes: vec![1] });
+	let screen = |instance| Reply::Snapshot {
+		pane: 1,
+		cols: 80,
+		rows: 24,
+		exited: None,
+		keep_open: false,
+		screen: Bytes::new(),
+		instance,
+		restart_id: 0,
+	};
+	let pages = || -> Vec<u64> {
+		client
+			.updates()
+			.into_iter()
+			.filter_map(|u| match u {
+				Update::History { pane: 1, instance, .. } => Some(instance),
+				_ => None,
+			})
+			.collect()
+	};
+	client.shared.apply(screen(1));
+	client.shared.apply(synced(1, 0, 1000));
+	assert_eq!(drain(&sent).last(), Some(&page(1, 1000, 1)));
+	// Pane 1 restarts (instance 2), then its screen comes once more.
+	for (late, instance) in [(1, 2), (2, 2)] {
+		client.shared.apply(screen(instance));
+		client.shared.apply(answer(1, 900, true, late));
+		assert_eq!(pages(), [0; 0], "before the screen's `Synced`");
+		client.shared.apply(synced(1, 0, 500));
+		assert_eq!(drain(&sent), [page(1, 500, late + 1)]);
+		client.shared.apply(answer(1, 900, true, late));
+		assert_eq!(pages(), [0; 0], "while the screen's own page is in flight");
+	}
+	client.shared.apply(answer(1, 400, true, 3));
+	assert_eq!(pages(), [2], "the screen's own page");
+	client.want_history(1);
+	assert_eq!(drain(&sent), [page(1, 400, 4)], "paging goes on from it");
 }
 
 #[test]
@@ -2399,4 +2514,193 @@ fn a_daemon_before_pushes_is_asked_nothing_and_a_reconnected_link_says_again_it_
 		Request::Presence { active: false },
 		Request::Presence { active: true },
 	]);
+}
+
+#[test]
+fn history_updates_carry_the_latest_screen_instance() {
+	let (client, _sent) = recording(wire::VERSION, None);
+	client.shared.apply(Reply::Snapshot {
+		pane:       7,
+		cols:       80,
+		rows:       24,
+		exited:     None,
+		keep_open:  false,
+		screen:     Bytes::new(),
+		instance:   3,
+		restart_id: 0,
+	});
+	client.shared.apply(history(7, 0, false));
+	assert!(
+		client
+			.updates()
+			.iter()
+			.any(|update| matches!(update, Update::History { pane: 7, instance: 3, .. }))
+	);
+
+	// A late cold history page arriving after `Reply::Waking` must keep the
+	// hibernated screen's instance rather than being attributed to the
+	// incoming live wake instance.
+	client.shared.apply(Reply::Hibernated {
+		pane:             7,
+		snapshot:         1,
+		title:            String::new(),
+		cwd:              String::new(),
+		cols:             80,
+		rows:             24,
+		omp_session_file: None,
+		keep_awake:       false,
+		header:           Bytes::new(),
+		tail_screen:      Bytes::new(),
+		tail_chunks:      0,
+		loaded_chunks:    Vec::new(),
+		wake_error:       None,
+		instance:         4,
+		history_lines:    10,
+	});
+	client.shared.apply(Reply::Waking { pane: 7, instance: 5 });
+	client.shared.apply(history(7, 0, false));
+	assert!(
+		client
+			.updates()
+			.iter()
+			.any(|update| matches!(update, Update::History { pane: 7, instance: 4, .. }))
+	);
+
+	// Once the woken live snapshot arrives, subsequent history pages carry
+	// the live instance.
+	client.shared.apply(Reply::Snapshot {
+		pane:       7,
+		cols:       80,
+		rows:       24,
+		exited:     None,
+		keep_open:  false,
+		screen:     Bytes::new(),
+		instance:   5,
+		restart_id: 0,
+	});
+	client.shared.apply(history(7, 0, false));
+	assert!(
+		client
+			.updates()
+			.iter()
+			.any(|update| matches!(update, Update::History { pane: 7, instance: 5, .. }))
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
+	use super::super::identity::{Hop, Identity, Method};
+
+	let run = |kind: ClientKind, native: bool, server_version: u32, server_identity: Identity| {
+		let (ours, mut peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+		let handle = stencil_thread::Builder::new("test-handshake-peer", stencil_thread::Qos::User)
+			.spawn(move || {
+				let first = wire::read_frame(&mut peer).expect("hello frame");
+				let hello = Request::decode(Bytes::from(first)).expect("hello");
+				let welcome = Reply::Welcome {
+					ids:      1,
+					layout:   None,
+					panes:    0,
+					identity: server_identity,
+					conn:     7,
+					build:    None,
+					version:  server_version,
+					plugins:  None,
+					window:   Some(String::new()),
+					room:     None,
+				};
+				wire::write_frame(&mut peer, &welcome.frame().expect("welcome frame"))
+					.expect("send welcome");
+				let mut follow_ups = Vec::new();
+				while let Ok(frame) = wire::read_frame(&mut peer) {
+					follow_ups.push(Request::decode(Bytes::from(frame)).expect("follow-up"));
+				}
+				(hello, follow_ups)
+			})
+			.expect("spawn peer");
+		let (client, _welcome) =
+			Client::handshake(ours, kind, "", Attach::Restore, HANDSHAKE, native).expect("handshake");
+		client.detach();
+		handle.join().expect("peer thread")
+	};
+
+	let local = Identity::chain(vec![], Hop::new("me", Method::Local, "", "box", "me"));
+	if Identity::from_env().is_some_and(|id| id.acting().method != Method::Local) {
+		// Running the tests inside a remote Tern pane cannot confer native
+		// provenance.
+		let (hello, follow) = run(ClientKind::Window, true, wire::SESSION_ENV_LEVEL, local);
+		assert!(matches!(hello, Request::Hello { native: false, .. }), "{hello:?}");
+		assert!(follow.is_empty(), "{follow:?}");
+		// Exercise the local cases in a fresh process, not by mutating the test
+		// runner.
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.arg("--exact")
+			.arg(concat!(
+				"daemon::client::tests::handshake_marks_native_only_when_opted_in_and_",
+				"gates_session_env_on_level"
+			))
+			.env_remove(super::super::identity::IDENTITY_ENV)
+			.status()
+			.unwrap();
+		assert!(status.success(), "{status}");
+		return;
+	}
+	let remote = Identity::chain(
+		vec![],
+		Hop::new("alice@github", Method::Tailscale, "100.64.0.2", "box", "alice"),
+	);
+
+	// Level 99 daemon: real handshake marks `native: true` on Hello (which
+	// level-99 daemons ignore) and never sends `Request::SessionEnv`.
+	let (hello_old, follow_old) =
+		run(ClientKind::Window, true, wire::SESSION_ENV_LEVEL - 1, local.clone());
+	assert!(matches!(hello_old, Request::Hello { native: true, .. }), "{hello_old:?}");
+	assert!(
+		!follow_old
+			.iter()
+			.any(|req| matches!(req, Request::SessionEnv(_))),
+		"level 99 peer must not receive SessionEnv: {follow_old:?}"
+	);
+
+	// Shared non-opted-in handshake (`native: false`, e.g. `/api` Script):
+	// Hello carries `native: false` and never sends `Request::SessionEnv`.
+	let (hello_non_native, follow_non_native) =
+		run(ClientKind::Cli, false, wire::SESSION_ENV_LEVEL, local.clone());
+	assert!(
+		matches!(hello_non_native, Request::Hello { native: false, .. }),
+		"{hello_non_native:?}"
+	);
+	assert!(
+		!follow_non_native
+			.iter()
+			.any(|req| matches!(req, Request::SessionEnv(_))),
+		"non-native handshake must not send SessionEnv: {follow_non_native:?}"
+	);
+
+	// Remote Welcome identity: even an opted-in handshake never sends
+	// `Request::SessionEnv`.
+	let (_hello_remote, follow_remote) =
+		run(ClientKind::Window, true, wire::SESSION_ENV_LEVEL, remote);
+	assert!(
+		!follow_remote
+			.iter()
+			.any(|req| matches!(req, Request::SessionEnv(_))),
+		"remote Welcome identity must not receive SessionEnv: {follow_remote:?}"
+	);
+
+	// Level 100 local native window: Hello carries `native: true`, and on Linux
+	// the real handshake sends `Request::SessionEnv` matching the process's
+	// allowlisted desktop session snapshot.
+	let (hello_new, follow_new) = run(ClientKind::Window, true, wire::SESSION_ENV_LEVEL, local);
+	assert!(matches!(hello_new, Request::Hello { native: true, .. }), "{hello_new:?}");
+	#[cfg(target_os = "linux")]
+	assert_eq!(follow_new, [Request::SessionEnv(stencil_login::env::desktop_session())]);
+	#[cfg(not(target_os = "linux"))]
+	assert!(
+		!follow_new
+			.iter()
+			.any(|req| matches!(req, Request::SessionEnv(_))),
+		"{follow_new:?}"
+	);
 }

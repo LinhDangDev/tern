@@ -174,6 +174,14 @@ pub fn run(options: WindowOptions, app: Box<dyn App>) -> ! {
 	let delegate = AppDelegate::new(mtm, options, app);
 	ns_app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 	crate::launch_mark("platform");
+	if let Some(opens) = super::associations::take_collected() {
+		// The handoff's collector, not this delegate, received the launch.
+		delegate.open_first();
+		for urls in opens {
+			app_events::open_urls(mtm, &urls);
+		}
+		app_events::flush(mtm);
+	}
 	ns_app.run();
 	drop(delegate);
 	crate::finish_exit_work();
@@ -206,11 +214,7 @@ define_class!(
 		// frame instead of preceding it.
 		#[unsafe(method(applicationWillFinishLaunching:))]
 		fn will_finish_launching(&self, _notification: &NSNotification) {
-			crate::launch_mark("launching");
-			let Some((options, app)) = self.ivars().pending.take() else {
-				return;
-			};
-			open_window(self.mtm(), &options, app);
+			self.open_first();
 		}
 
 		// The launch's open requests (queued meanwhile) reach the window.
@@ -250,6 +254,14 @@ define_class!(
 );
 
 impl AppDelegate {
+	/// Open exactly once, even if a handoff finished launching before `run`.
+	fn open_first(&self) {
+		if let Some((options, app)) = self.ivars().pending.take() {
+			crate::launch_mark("launching");
+			open_window(self.mtm(), &options, app);
+		}
+	}
+
 	/// Creates the delegate holding what `applicationWillFinishLaunching:`
 	/// needs to open the window.
 	fn new(mtm: MainThreadMarker, options: WindowOptions, app: Box<dyn App>) -> Retained<Self> {
@@ -287,18 +299,29 @@ define_class!(
 		#[unsafe(method(windowDidChangeScreen:))]
 		fn window_did_change_screen(&self, _notification: &NSNotification) {
 			self.ivars().screen_changed();
+			#[cfg(feature = "webview")]
+			super::wpe::retry_display_link(self.mtm());
 		}
 
 		#[unsafe(method(windowDidChangeOcclusionState:))]
 		fn window_did_change_occlusion_state(&self, _notification: &NSNotification) {
 			// Frames paint nothing while the window is out of sight
 			// (`Host::visible`), so one coming into view needs a fresh frame.
+			// macOS marks windows occluded while their display sleeps and
+			// visible once the live display is ready, so the display link is
+			// rebuilt here: a link made for the discarded display object never
+			// fires again.
 			let view = self.ivars();
 			if view
 				.window()
 				.is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible))
 			{
+				view.rebuild_clock();
+				#[cfg(feature = "webview")]
+				super::wpe::retry_display_link(self.mtm());
 				view.request_frame();
+			} else {
+				view.dispatch(Event::OutOfSight);
 			}
 		}
 

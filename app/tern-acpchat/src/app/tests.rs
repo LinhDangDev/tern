@@ -166,6 +166,7 @@ const IDLE: Gate = Gate {
 	steering: false,
 	steers:   true,
 	owed:     false,
+	held:     false,
 };
 
 #[test]
@@ -192,11 +193,198 @@ fn enter_interrupts_a_running_turn_and_a_follow_up_waits_for_it() {
 	assert_eq!(Gate { stopping: true, ..running }.lane(Delivery::Interrupt), Lane::Queue);
 	// A follow-up neither steers nor stops the turn, and starts one when idle.
 	assert_eq!(running.lane(Delivery::FollowUp), Lane::Queue);
+	// One the agent can't take as a steer waits without stopping the turn.
+	assert_eq!(Gate { held: true, ..running }.lane(Delivery::Interrupt), Lane::Queue);
+	assert_eq!(Gate { held: true, ..plain }.lane(Delivery::Interrupt), Lane::Interrupt);
+	assert_eq!(Gate { held: true, ..IDLE }.lane(Delivery::Interrupt), Lane::Prompt);
 	assert_eq!(plain.lane(Delivery::FollowUp), Lane::Queue);
 	assert_eq!(IDLE.lane(Delivery::FollowUp), Lane::Prompt);
 	assert!(!running.drains());
 	assert_eq!(Gate { session: false, ..IDLE }.lane(Delivery::Interrupt), Lane::Queue);
 	assert!(!Gate { session: false, ..IDLE }.drains());
+}
+
+#[test]
+fn whitespace_only_input_keeps_the_draft_and_running_queue() {
+	for text in ["   ", "\t \n", "\u{a0}\u{2003}"] {
+		for path in ["enter", "ctrl+enter", "native-send"] {
+			let mut chat = Chat::agy();
+			chat.submit("working", Delivery::Interrupt);
+			assert_eq!(chat.sent(1), ["session/prompt"]);
+			chat.submit("next", Delivery::FollowUp);
+			chat.app.draft.composer.set(text, None);
+			chat.app.render(&mut chat.ui);
+			match path {
+				"native-send" => {
+					let event = json!({
+						"ev": "send", "sf": SURFACE, "id": "dock.composer.editor.line.input", "text": text,
+					});
+					let bytes = format!("\x1b_tsp;e;{event}\x1b\\").into_bytes();
+					chat.input.send(bytes).expect("the terminal");
+					let input = chat
+						.ui
+						.tern
+						.next(Some(Duration::ZERO))
+						.expect("reading the terminal")
+						.expect("the send");
+					chat.app.input(&mut chat.ui, input);
+				},
+				_ => {
+					chat
+						.app
+						.input(&mut chat.ui, tern_sdk::Input::Key(chord(path)));
+				},
+			}
+			assert_eq!(chat.app.draft.composer.text, text, "{path}");
+			assert!(
+				!chat
+					.app
+					.prompts
+					.turn
+					.as_ref()
+					.expect("running turn")
+					.stopping,
+				"{path}"
+			);
+			assert_eq!(texts(&chat.app.prompts.queue), ["next"], "{path}");
+		}
+	}
+}
+
+#[test]
+fn the_idle_send_button_leaves_whitespace_in_the_draft() {
+	const SEND: &str = "dock.composer.editor.bar.send";
+	let mut chat = Chat::agy();
+	let whitespace = " \u{a0}\u{2003}";
+	chat.app.draft.composer.set(whitespace, None);
+	chat.act(SEND, "click", Value::Null);
+	assert_eq!(chat.app.draft.composer.text, whitespace);
+	assert!(chat.app.prompts.turn.is_none());
+
+	chat.app.draft.composer.set("do work", None);
+	chat.act(SEND, "click", Value::Null);
+	assert_eq!(chat.wire(1)[0]["params"]["prompt"][0]["text"], "do work");
+}
+
+#[test]
+fn a_native_send_with_other_text_leaves_the_stored_draft() {
+	let mut chat = Chat::agy();
+	chat.submit("working", Delivery::Interrupt);
+	assert_eq!(chat.sent(1), ["session/prompt"]);
+	chat.app.draft.composer.set("stored draft", None);
+	chat.app.render(&mut chat.ui);
+	let event = json!({
+		"ev": "send", "sf": SURFACE, "id": "dock.composer.editor.line.input",
+		"text": "send this instead",
+	});
+	chat
+		.input
+		.send(format!("\x1b_tsp;e;{event}\x1b\\").into_bytes())
+		.expect("the terminal");
+	let input = chat
+		.ui
+		.tern
+		.next(Some(Duration::ZERO))
+		.expect("reading the terminal")
+		.expect("the send");
+	chat.app.input(&mut chat.ui, input);
+	assert_eq!(chat.app.draft.composer.text, "stored draft");
+	let sent = chat.wire(2);
+	assert_eq!(sent[1]["params"]["prompt"][0]["text"], "send this instead");
+}
+
+#[test]
+fn only_truly_empty_enter_advances_the_running_queue() {
+	let mut chat = Chat::agy();
+	chat.submit("working", Delivery::Interrupt);
+	assert_eq!(chat.sent(1), ["session/prompt"]);
+	chat.submit("next", Delivery::FollowUp);
+	chat.submit(" \u{a0}\u{2003}", Delivery::Interrupt);
+	assert!(
+		!chat
+			.app
+			.prompts
+			.turn
+			.as_ref()
+			.expect("running turn")
+			.stopping
+	);
+	assert_eq!(texts(&chat.app.prompts.queue), ["next"]);
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+	assert_eq!(chat.sent(2), ["session/prompt", "session/cancel"]);
+	assert!(
+		chat
+			.app
+			.prompts
+			.turn
+			.as_ref()
+			.expect("running turn")
+			.stopping
+	);
+	assert_eq!(texts(&chat.app.prompts.queue), ["next"]);
+	chat.answer(Some("working"), Ok(json!({"stopReason": "cancelled"})));
+	let sent = chat.wire_until(|sent| {
+		sent
+			.iter()
+			.filter(|m| m["method"] == "session/prompt")
+			.count()
+			== 2
+	});
+	let prompts: Vec<&Value> = sent
+		.iter()
+		.filter(|m| m["method"] == "session/prompt")
+		.collect();
+	assert_eq!(prompts[1]["params"]["prompt"][0]["text"].as_str(), Some("next"));
+	assert!(texts(&chat.app.prompts.queue).is_empty());
+}
+
+#[test]
+fn text_and_image_only_drafts_still_send_from_the_composer() {
+	for image in [false, true] {
+		let mut chat = Chat::with(json!({
+			"protocolVersion": 1,
+			"agentCapabilities": {"promptCapabilities": {"image": true}},
+		}));
+		chat
+			.app
+			.draft
+			.composer
+			.set(if image { "   " } else { "do work" }, None);
+		if image {
+			chat
+				.app
+				.draft
+				.composer
+				.attach(crate::composer::Attachment::new(vec![1, 2], "image/png".to_owned()));
+		}
+		chat
+			.app
+			.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+		let sent =
+			chat.wire_until(|messages| messages.iter().any(|m| m["method"] == "session/prompt"));
+		let prompt = &sent
+			.iter()
+			.find(|m| m["method"] == "session/prompt")
+			.expect("a prompt")["params"]["prompt"];
+		let content = prompt.as_array().expect("content blocks");
+		if image {
+			assert!(
+				content.iter().any(|b| b["type"] == "image"
+					&& b["data"] == "AQI="
+					&& b["mimeType"] == "image/png")
+			);
+		} else {
+			assert!(
+				content
+					.iter()
+					.any(|b| b["type"] == "text" && b["text"] == "do work")
+			);
+		}
+		assert!(chat.app.draft.composer.text.is_empty());
+		assert!(chat.app.draft.composer.attachments().is_empty());
+	}
 }
 
 /// A queued prompt `text` without images, sent with Enter.
@@ -205,6 +393,7 @@ fn queued(text: &str) -> Queued {
 		text:        text.to_owned(),
 		attachments: Vec::new(),
 		delivery:    Delivery::Interrupt,
+		held:        false,
 	}
 }
 
@@ -291,6 +480,54 @@ fn esc_ends_its_sessions_requests_and_its_prompts_only() {
 	assert!(request.ends(&withdrawn));
 	assert!(!session.ends(&withdrawn));
 	assert!(!Scope::Turn.ends(&withdrawn));
+}
+
+#[test]
+fn an_approval_closes_once_its_call_settles_without_an_answer() {
+	/// A subagent's call: its conversation id, then the call's.
+	const CALL: &str = "3b3f949c-742c-4ba1-92fc-0f589485e94a:call_RC";
+	let mut chat = Chat::agy();
+	chat.submit("Check the exit code", Delivery::Interrupt);
+	chat.asks(1, CALL, "echo sub-ok; exit 3");
+	chat.asks(2, "call_LS", "ls");
+	let mut asks_after = |session: &str, call: &str, status: &str| {
+		chat.asks_after(
+			session,
+			json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": status}),
+		)
+	};
+	let first = Some("echo sub-ok; exit 3".to_owned());
+	assert_eq!(asks_after("s1", CALL, "pending"), first);
+	assert_eq!(asks_after("s1", "call_RF", "failed"), first, "another call");
+	assert_eq!(asks_after("child", CALL, "failed"), first, "another session's call");
+	// What agy 1.6.3 sends after 60 seconds without an answer.
+	assert_eq!(asks_after("s1", CALL, "in_progress"), first);
+	assert_eq!(asks_after("s1", CALL, "failed").as_deref(), Some("ls"), "the next approval");
+	assert_eq!(chat.wire(2)[1], cancelled(1));
+}
+
+#[test]
+fn a_queued_approval_ends_with_its_call_and_a_retry_asks_again() {
+	let mut chat = Chat::agy();
+	chat.submit("Check the exit code", Delivery::Interrupt);
+	chat.asks(1, "call_RC", "echo sub-ok; exit 3");
+	chat.asks(2, "call_LS", "ls");
+	let first = Some("echo sub-ok; exit 3".to_owned());
+	// The one behind it ends, reported as a whole call.
+	let done = |call: &str| json!({"sessionUpdate": "tool_call", "toolCallId": call, "title": call, "status": "completed"});
+	assert_eq!(chat.asks_after("s1", done("call_LS")), first);
+	let update = |status: &str| json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_RC", "status": status});
+	assert_eq!(chat.asks_after("s1", update("failed")), None, "`ls` doesn't show up later");
+	// Tried again, the call asks again: that it failed before doesn't count.
+	chat.asks(3, "call_RC", "echo sub-ok; exit 3");
+	assert_eq!(chat.asks_after("s1", update("in_progress")), first);
+	assert_eq!(chat.asks_after("s1", done("call_RC")), None);
+	assert_eq!(chat.wire(4)[1..], [2, 1, 3].map(cancelled));
+}
+
+/// The answer to request `id` that no longer needs one.
+fn cancelled(id: u64) -> Value {
+	json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}})
 }
 
 #[test]
@@ -564,6 +801,93 @@ fn a_refused_steer_keeps_its_own_images() {
 	assert!(queue[1].attachments.is_empty());
 }
 
+#[test]
+fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
+	use crate::{
+		agy,
+		model::ToolStatus,
+		transcript::{Log, now_ms},
+	};
+
+	let dir = tempfile::tempdir().expect("dir");
+	// The result of `step`, its picture padded to 1.5 MB: not all go at once.
+	// From step 8 on they are wider than Tern draws.
+	let result = |step: u64| {
+		let path = dir.path().join(format!("media_{step}.png"));
+		let width = if step < 8 { 1 } else { 5_000 };
+		let mut png = Vec::new();
+		stencil_image::encode_png(width, 1, &vec![Default::default(); width as usize], &mut png)
+			.expect("a PNG");
+		png.resize(3 << 19, step as u8);
+		std::fs::write(&path, png).expect("write the picture");
+		json!({"type": "GENERIC", "status": "DONE", "step_index": step,
+			"content": "Showing binary file of type image/png (MediaResolution=high)",
+			"media": [{"mime_type": "image/png", "uri": path}]})
+	};
+	// A reply looking at a picture in each of `steps`, and their results.
+	let look = |steps: std::ops::Range<u64>| {
+		let call = json!({"name": "read_file", "args": {"Path": "\"shot.png\""}});
+		let reply = json!({"type": "PLANNER_RESPONSE", "status": "DONE",
+			"step_index": steps.start - 1, "created_at": "2026-12-23T17:10:15-07:00",
+			"tool_calls": steps.clone().map(|_| &call).collect::<Vec<_>>()});
+		std::iter::once(reply)
+			.chain(steps.map(result))
+			.map(|record| serde_json::from_value(record).expect("a record"))
+			.collect()
+	};
+	let mut chat = Chat::agy();
+	chat.app.transcript.submit("look", 0, now_ms());
+	for status in ["in_progress", "completed"] {
+		let launch = json!({"sessionUpdate": "tool_call", "toolCallId": "call", "status": status,
+			"title": "Run invoke_subagent", "name": "invoke_subagent",
+			"rawInput": {"Role": "Reader", "TypeName": "self", "Prompt": "look"}});
+		let launch = serde_json::from_value(launch).expect("a launch");
+		chat
+			.app
+			.transcript
+			.apply(launch, now_ms(), &mut |_, _| None);
+	}
+	assert_eq!(chat.app.transcript.agy_launch("call").as_deref(), Some("call"));
+	let observe = |chat: &mut Chat, steps: Vec<agy::Step>| {
+		let update = agy::Update {
+			call: "call".to_owned(),
+			session: "child".to_owned(),
+			status: ToolStatus::Running,
+			steps,
+		};
+		chat.app.transcript.observe("s1", update, now_ms());
+		chat.app.render(&mut chat.ui);
+	};
+	let shown = |chat: &Chat| -> Vec<u64> {
+		let child = chat.app.transcript.observed().next().expect("the child");
+		let Log::Local(log) = child.log else {
+			panic!("a log of its own")
+		};
+		let drawn = |step: &u64| {
+			log.tool(&format!("agy:{step}"))
+				.is_some_and(|tool| tool.image(0).is_some())
+		};
+		(0..11).filter(drawn).collect()
+	};
+
+	observe(&mut chat, look(2..5));
+	assert!(shown(&chat).is_empty(), "nobody looks at them yet");
+	chat.app.view_child("call");
+	chat.app.render(&mut chat.ui);
+	assert_eq!(shown(&chat), [3, 4]);
+	assert!(chat.app.screen.dirty, "the rest is still to come");
+	chat.app.render(&mut chat.ui);
+	assert_eq!(shown(&chat), [2, 3, 4]);
+	assert!(!chat.app.screen.dirty);
+	observe(&mut chat, look(6..7));
+	assert_eq!(shown(&chat), [2, 3, 4, 6], "one it looks at while open");
+	observe(&mut chat, look(8..11));
+	assert!(chat.app.screen.dirty, "reading what it won't draw takes as long");
+	chat.app.render(&mut chat.ui);
+	assert!(!chat.app.screen.dirty);
+	assert_eq!(shown(&chat), [2, 3, 4, 6]);
+}
+
 /// The reply that opens a TSP session.
 const HELLO: &[u8] = b"\x1b_tsp;r;{\"r\":\"hello\",\"v\":1,\"credits\":2}\x1b\\";
 
@@ -776,6 +1100,29 @@ impl Chat {
 		self.app.submit(&mut self.ui, text, delivery);
 	}
 
+	/// The agent asks to approve `call`, titled `title`, as its request `id`.
+	fn asks(&mut self, id: u64, call: &str, title: &str) {
+		let request = serde_json::from_value(json!({"sessionId": "s1",
+			"toolCall": {"toolCallId": call, "title": title, "kind": "execute", "status": "pending"},
+			"options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+				{"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}))
+		.expect("a permission request");
+		self
+			.app
+			.event(&mut self.ui, Event::Permission { id: json!(id), request });
+	}
+
+	/// The approval on screen once `session` sent `update`.
+	fn asks_after(&mut self, session: &str, update: Value) -> Option<String> {
+		self.update_in(session, update);
+		self.app.show_waiting();
+		self
+			.app
+			.requests
+			.blocker()
+			.map(|(_, title)| title.to_owned())
+	}
+
 	/// The agent answers the one request in flight `picks` chooses with
 	/// `result`.
 	fn reply(&mut self, picks: impl Fn(&Pending) -> bool, result: Result<Value, RpcError>) {
@@ -797,11 +1144,80 @@ impl Chat {
 	}
 
 	fn stream_in(&mut self, session: &str, text: &str) {
-		let update = serde_json::from_value(json!({
-			"sessionUpdate": "agent_message_chunk",
-			"content": {"type": "text", "text": text},
-		}))
-		.expect("a reply chunk");
+		self.update_in(
+			session,
+			json!({
+				"sessionUpdate": "agent_message_chunk",
+				"content": {"type": "text", "text": text},
+			}),
+		);
+	}
+
+	/// Claude's adapter passes on the Claude Code `message` of `session`.
+	fn claude_message(&mut self, session: &str, message: Value) {
+		let params = json!({"sessionId": session, "message": message});
+		let method = ext::CLAUDE_SDK_MESSAGE.to_owned();
+		self
+			.app
+			.event(&mut self.ui, Event::Notification { method, params });
+	}
+
+	/// Claude Code starts a cycle.
+	fn claude_init(&mut self) {
+		self.claude_message("s1", json!({"type": "system", "subtype": "init"}));
+	}
+
+	/// Claude Code goes `running` or `idle`.
+	fn claude_state(&mut self, state: &str) {
+		self.claude_message(
+			"s1",
+			json!({"type": "system", "subtype": "session_state_changed", "state": state}),
+		);
+	}
+
+	/// Claude Code's cycle ends after `turns` model turns, the session having
+	/// cost `cost`; the adapter's usage follows.
+	fn claude_result(&mut self, turns: u64, cost: f64) {
+		self.claude_message(
+			"s1",
+			json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": turns,
+				"terminal_reason": "completed", "total_cost_usd": cost}),
+		);
+		self.usage(Some(cost));
+	}
+
+	/// The agent reports its context, and the session's cost if given.
+	fn usage(&mut self, cost: Option<f64>) {
+		let mut update = json!({"sessionUpdate": "usage_update", "used": 1_000, "size": 200_000});
+		if let Some(amount) = cost {
+			update["cost"] = json!({"amount": amount, "currency": "USD"});
+		}
+		self.update_in("s1", update);
+	}
+
+	/// The chat's turns: their source label and cost in cents.
+	fn turns(&self) -> Vec<(Option<&str>, Option<f64>)> {
+		let cents = |cost: &crate::transcript::Cost| (cost.amount * 100.0).round();
+		self
+			.app
+			.transcript
+			.items()
+			.iter()
+			.filter_map(|item| match &item.entry {
+				Entry::Turn(turn) => Some((turn.source.as_deref(), turn.cost.as_ref().map(cents))),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// Whether a turn runs, and whether the agent started it.
+	fn running(&self) -> Option<bool> {
+		self.app.prompts.turn.as_ref().map(|turn| turn.agent)
+	}
+
+	/// The agent sends `update` on `session`.
+	fn update_in(&mut self, session: &str, update: Value) {
+		let update = serde_json::from_value(update).expect("a session update");
 		let note = acp::SessionNotification::new(acp::SessionId::new(session.to_owned()), update);
 		self.app.event(&mut self.ui, Event::Update(note));
 	}
@@ -925,6 +1341,260 @@ impl Chat {
 }
 
 #[test]
+fn codex_commands_wait_for_the_turn_while_other_agents_steer_them() {
+	let init = |name: &str| {
+		json!({
+			"protocolVersion": 1,
+			"agentInfo": {"name": name, "version": "1.0.0"},
+			"_meta": {"steering": {"supported": true}},
+		})
+	};
+	let commands = || {
+		vec![
+			acp::AvailableCommand::new("status", "Show status"),
+			acp::AvailableCommand::new("$tidy", "Tidy up"),
+		]
+	};
+
+	// The first turn can start before available_commands_update arrives.
+	let mut early = Chat::opened(init("@agentclientprotocol/codex-acp"));
+	early.submit("A", Delivery::Interrupt);
+	early.submit("/STATUS", Delivery::Interrupt);
+	assert_eq!(texts(&early.app.prompts.queue), ["/STATUS"]);
+	early.answer(Some("A"), Ok(json!({"stopReason": "end_turn"})));
+	assert_eq!(early.prompted(2), ["A", "/STATUS"]);
+
+	let mut codex = Chat::opened(init("@agentclientprotocol/codex-acp"));
+	codex.app.transcript.session.commands = commands();
+	codex.submit("A", Delivery::Interrupt);
+	codex.submit("/status", Delivery::Interrupt);
+	assert_eq!(codex.sent(2), ["session/new", "session/prompt"]);
+	assert_eq!(texts(&codex.app.prompts.queue), ["/status"]);
+	// What follows the command waits behind it, ahead of the follow-ups.
+	codex.submit("later", Delivery::FollowUp);
+	codex.submit("B", Delivery::Interrupt);
+	assert_eq!(codex.sent(2), ["session/new", "session/prompt"]);
+	assert_eq!(texts(&codex.app.prompts.queue), ["/status", "B", "later"]);
+	codex.answer(Some("A"), Ok(json!({"stopReason": "end_turn"})));
+	assert_eq!(codex.sent(3), ["session/new", "session/prompt", "session/prompt"]);
+	assert_eq!(codex.prompted(2), ["A", "/status"]);
+	// Nor does anything overtake it during the command's own turn.
+	codex.submit("C", Delivery::Interrupt);
+	assert_eq!(codex.sent(3), ["session/new", "session/prompt", "session/prompt"]);
+	assert_eq!(texts(&codex.app.prompts.queue), ["B", "C", "later"]);
+
+	// A command queued as a follow-up holds nothing back.
+	let mut follow = Chat::opened(init("@agentclientprotocol/codex-acp"));
+	follow.app.transcript.session.commands = commands();
+	follow.submit("A", Delivery::Interrupt);
+	follow.submit("/status", Delivery::FollowUp);
+	follow.submit("B", Delivery::Interrupt);
+	assert_eq!(follow.sent(3), ["session/new", "session/prompt", "_session/steering"]);
+	assert_eq!(texts(&follow.app.prompts.queue), ["/status"]);
+	// C queues while B is unanswered, but it isn't waiting on a command.
+	follow.submit("C", Delivery::Interrupt);
+	follow.reply(|p| matches!(p, Pending::Steer), Ok(json!({"outcome": "injected"})));
+	follow.submit("D", Delivery::Interrupt);
+	assert_eq!(texts(&follow.app.prompts.queue), ["C", "/status"]);
+	assert_eq!(follow.sent(4)[3], "_session/steering");
+
+	let mut skill = Chat::opened(init("@agentclientprotocol/codex-acp"));
+	skill.app.transcript.session.commands = commands();
+	skill.submit("A", Delivery::Interrupt);
+	skill.submit("/$tidy", Delivery::Interrupt);
+	assert_eq!(skill.sent(3), ["session/new", "session/prompt", "_session/steering"]);
+	assert!(skill.app.prompts.queue.is_empty());
+
+	let mut claude = Chat::opened(init("claude-agent-acp"));
+	claude.app.transcript.session.commands = commands();
+	claude.submit("A", Delivery::Interrupt);
+	claude.submit("/status", Delivery::Interrupt);
+	assert_eq!(claude.sent(3), ["session/new", "session/prompt", "_session/steering"]);
+	assert!(claude.app.prompts.queue.is_empty());
+}
+
+#[test]
+fn claudes_own_turns_run_from_their_first_output_to_their_result() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+
+	// A prompt's turn has the same messages around it; its answer ends it.
+	chat.submit("A", Delivery::Interrupt);
+	chat.claude_state("running");
+	chat.claude_init();
+	chat.stream("waiting");
+	chat.claude_result(1, 0.10);
+	assert_eq!(chat.running(), Some(false));
+	chat.answer(Some("A"), Ok(json!({"stopReason": "end_turn"})));
+	chat.claude_state("idle");
+	assert_eq!(chat.running(), None);
+
+	// Three background tasks finished together: one cycle without work, then
+	// the ones that answer them.
+	chat.claude_state("running");
+	chat.claude_message("s2", json!({"type": "system", "subtype": "init"}));
+	chat.usage(None);
+	assert_eq!(chat.running(), None, "another session's cycle");
+	chat.claude_init();
+	chat.claude_result(0, 0.10);
+	assert_eq!(chat.running(), None);
+	chat.claude_init();
+	chat.usage(None);
+	assert_eq!(chat.running(), Some(true));
+	chat.stream("two of three passed");
+	chat.submit("B", Delivery::FollowUp);
+	assert_eq!(chat.prompted(1), ["A"], "queued behind Claude's turn");
+	chat.claude_result(1, 0.15);
+	assert_eq!(chat.prompted(2), ["A", "B"]);
+	assert_eq!(chat.running(), Some(false));
+
+	// The queued prompt pays for its own work only.
+	chat.claude_init();
+	chat.usage(None);
+	chat.stream("all passed");
+	chat.claude_result(1, 0.18);
+	chat.answer(Some("B"), Ok(json!({"stopReason": "end_turn"})));
+	assert_eq!(chat.turns(), [
+		(None, Some(10.0)),
+		(Some("Background"), Some(5.0)),
+		(None, Some(3.0)),
+	]);
+
+	// The last subagent's report was answered already: no work, no turn.
+	chat.claude_init();
+	chat.claude_result(0, 0.18);
+	assert_eq!(chat.running(), None);
+	chat.claude_state("idle");
+	assert_eq!(chat.running(), None);
+	assert_eq!(chat.turns().len(), 3);
+}
+
+#[test]
+fn a_prompt_never_pays_for_a_background_result_before_the_first_usage_update() {
+	for stop in [false, true] {
+		let mut chat = Chat::with(json!({"protocolVersion": 1}));
+		chat.claude_init();
+		chat.stream("background");
+		chat.submit("next", Delivery::FollowUp);
+		if stop {
+			chat.app.cancel_turn(&mut chat.ui);
+			chat.claude_message(
+				"s1",
+				json!({"type": "result", "is_error": true, "terminal_reason": "aborted_streaming",
+					"total_cost_usd": 0.10}),
+			);
+			chat.usage(Some(0.10));
+		} else {
+			chat.claude_result(1, 0.10);
+		}
+		assert_eq!(chat.running(), Some(false));
+		chat.claude_init();
+		chat.stream("answer");
+		chat.claude_result(1, 0.13);
+		chat.answer(Some("next"), Ok(json!({"stopReason": "end_turn"})));
+		assert_eq!(chat.turns().last(), Some(&(None, Some(3.0))));
+	}
+}
+
+#[test]
+fn a_fork_does_not_inherit_the_parents_late_background_turn() {
+	let mut chat =
+		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	chat.app.fork_session(acp::SessionId::new("s1"), None);
+	chat.claude_init();
+	chat.stream("late output");
+	chat.submit("continue", Delivery::FollowUp);
+	chat.reply(|p| matches!(p, Pending::Fork(_)), Ok(json!({"sessionId": "s2"})));
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	assert_eq!(chat.running(), Some(false));
+	assert_eq!(chat.wire(3)[2]["params"]["sessionId"], "s2");
+}
+
+#[test]
+fn a_placeholder_result_leaves_claudes_own_turn_and_the_queue_waiting() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	chat.claude_init();
+	chat.stream("looking");
+	chat.submit("next", Delivery::FollowUp);
+	chat.claude_result(0, 0.10);
+	assert_eq!(chat.running(), Some(true));
+	chat.stream("done");
+	chat.claude_result(1, 0.15);
+	assert_eq!(chat.prompted(1), ["next"]);
+	assert_eq!(chat.running(), Some(false));
+}
+
+#[test]
+fn an_idle_ends_claudes_own_turn_only_when_no_result_explains_it() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+
+	// The idle after an earlier result comes late, past the next output.
+	chat.claude_state("running");
+	chat.claude_init();
+	chat.stream("first");
+	chat.claude_result(1, 0.10);
+	chat.claude_init();
+	chat.stream("second");
+	chat.claude_state("idle");
+	assert_eq!(chat.running(), Some(true));
+	chat.claude_result(1, 0.15);
+	assert_eq!(chat.running(), None);
+
+	// Two independent results can both have an idle still on its way.
+	chat.claude_init();
+	chat.stream("another");
+	chat.claude_result(1, 0.16);
+	chat.claude_init();
+	chat.stream("still working");
+	chat.claude_state("idle");
+	chat.claude_state("idle");
+	assert_eq!(chat.running(), Some(true));
+	chat.claude_result(1, 0.17);
+	assert_eq!(chat.running(), None);
+
+	// Claude Code goes idle without ever sending the result.
+	chat.claude_state("idle");
+	chat.claude_state("running");
+	chat.claude_init();
+	chat.stream("third");
+	chat.claude_state("idle");
+	assert_eq!(chat.running(), None);
+}
+
+#[test]
+fn stopping_claudes_own_turn_settles_it_before_its_result() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	chat.claude_init();
+	chat.stream("Once upon");
+	chat.app.cancel_turn(&mut chat.ui);
+	assert_eq!(chat.sent(1), ["session/cancel"]);
+	chat.stream(" a time");
+	assert_eq!(chat.running(), None, "output still on its way opens no turn");
+
+	// The stopped turn's late result leaves the next prompt's turn alone.
+	chat.submit("next", Delivery::Interrupt);
+	chat.claude_message(
+		"s1",
+		json!({"type": "result", "is_error": true, "terminal_reason": "aborted_streaming"}),
+	);
+	assert_eq!(chat.running(), Some(false));
+}
+
+#[test]
+fn only_claude_is_asked_for_its_messages() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	assert_eq!(chat.app.session_meta(), None);
+	chat.app.launch.agent.id = "claude".to_owned();
+	let without_thinking = chat.app.session_meta().expect("the messages");
+	assert_eq!(without_thinking, ext::claude_turns_meta());
+	chat.app.launch.show_thinking = true;
+	let meta = chat.app.session_meta().expect("the messages and thinking");
+	assert_eq!(
+		meta["claudeCode"]["emitRawSDKMessages"],
+		without_thinking["claudeCode"]["emitRawSDKMessages"]
+	);
+}
+
+#[test]
 fn antigravity_turns_take_a_second_prompt_and_end_with_its_answer() {
 	let end_turn = || Ok(json!({"stopReason": "end_turn"}));
 	let mut chat = Chat::agy();
@@ -943,6 +1613,42 @@ fn antigravity_turns_take_a_second_prompt_and_end_with_its_answer() {
 	assert_eq!(chat.sent(3), ["session/prompt", "session/prompt", "session/prompt"]);
 	chat.answer(Some("later"), end_turn());
 	assert!(chat.app.prompts.turn.is_none());
+}
+
+#[test]
+fn editing_an_antigravity_prompt_cuts_the_session_before_it_where_agy_can() {
+	for (version, method) in [("1.6.0", "session/fork"), ("1.5.32", "session/new")] {
+		let mut chat = Chat::with(json!({
+			"protocolVersion": 1,
+			"agentCapabilities": {"loadSession": true, "sessionCapabilities": {"fork": {}}},
+			"agentInfo": {"name": "Antigravity ACP Server", "version": version},
+		}));
+		for (text, id) in [("A", "step-1"), ("B", "step-2")] {
+			chat.submit(text, Delivery::Interrupt);
+			let update = serde_json::from_value(json!({
+				"sessionUpdate": "agent_message_chunk",
+				"messageId": id,
+				"content": {"type": "text", "text": "reply"},
+			}))
+			.expect("a reply chunk");
+			let note = acp::SessionNotification::new(acp::SessionId::new("s1"), update);
+			chat.app.event(&mut chat.ui, Event::Update(note));
+			chat.answer(Some(text), Ok(json!({"stopReason": "end_turn"})));
+		}
+		let items = chat.app.transcript.items();
+		let second = items
+			.iter()
+			.rposition(|item| matches!(item.entry, Entry::User(_)))
+			.expect("B's card");
+		chat.app.rewind(second);
+		assert_eq!(chat.app.draft.composer.text, "B");
+		let edit = &chat.wire(3)[2];
+		assert_eq!(edit["method"], method, "{version}");
+		if method == "session/fork" {
+			assert_eq!(edit["params"]["sessionId"], "s1");
+			assert_eq!(edit["params"]["_meta"]["jetbrains"]["air"]["fork"]["messageId"], "step-1");
+		}
+	}
 }
 
 #[test]
@@ -997,6 +1703,124 @@ fn a_steer_refused_for_a_sign_in_keeps_the_reply_and_asks_once_the_turn_settles(
 	assert_eq!(chat.prompted(7), ["A", "B", "later", "C", "D", "E", "E"]);
 }
 
+#[test]
+fn a_custom_antigravity_launch_keeps_the_edited_prompt_in_range() {
+	let mut chat = Chat::agy();
+	chat.app.launch.agent.id = "work-agy".to_owned();
+	chat.app.launch.agent.source = Source::Custom;
+	let end_turn = || Ok(json!({"stopReason": "end_turn"}));
+	chat.submit("first", Delivery::Interrupt);
+	chat.stream(&"x".repeat(200_000));
+	chat.answer(Some("first"), end_turn());
+	let second = chat.app.transcript.items().len();
+	chat.submit("second", Delivery::Interrupt);
+	chat.answer(Some("second"), end_turn());
+	chat.app.rewind(second);
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s2"})));
+	chat.submit("edited", Delivery::Interrupt);
+
+	// The traffic log clips long requests. Inspect the pending request itself.
+	let ids = chat.app.requests.ids(|p| matches!(p, Pending::Prompt(_)));
+	assert_eq!(ids.len(), 1, "requests in flight");
+	let request = chat.app.requests.answered(ids[0]).expect("in flight");
+	let blocks = &request.params["prompt"];
+	let history = blocks[0]["text"].as_str().expect("the context block");
+	assert!(history.contains("<truncated ") && history.len() < 132_000);
+	assert_eq!(blocks[1]["text"], "edited");
+}
+
+#[test]
+fn a_long_new_prompt_leaves_antigravity_less_of_the_earlier_messages() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	for n in 0..40 {
+		let text = format!("message {n}. {}", "soil, water, light\n".repeat(500));
+		chat.app.transcript.submit(text, 0, 1_000);
+		let done = End::Response(json!({"stopReason": "end_turn"}));
+		chat.app.transcript.end_turn(done, 1_100);
+	}
+	let entries = chat.app.transcript.items().len();
+	chat.app.transcript.start_session(entries);
+	let mut earlier = |agent: &str, prompt: &str| {
+		chat.app.launch.agent.id = agent.to_owned();
+		let caps = acp::PromptCapabilities::new();
+		let new = crate::prompt::build(prompt, Path::new("."), Vec::new(), &caps);
+		match chat.app.earlier_messages(&new) {
+			Some(acp::ContentBlock::Text(history)) => history.text,
+			other => panic!("no text: {other:?}"),
+		}
+	};
+	let long = "a line of a log\n".repeat(5_000);
+	for prompt in ["Why?", &long] {
+		let agy = earlier("agy", prompt);
+		let size = agy.len() + prompt.len();
+		assert!((120_000..132_000).contains(&size), "{size} bytes");
+		assert!(agy.contains("message 39.") && !agy.contains("message 0."));
+		let other = earlier("other", prompt);
+		assert!((0..40).all(|n| other.contains(&format!("message {n}."))));
+	}
+}
+
+#[test]
+fn an_approval_names_the_subagent_that_asks() {
+	/// The text of the node with `role` in the sheet.
+	fn text_of(node: &Node<Msg>, role: &str) -> Option<String> {
+		if node.props().get("role").and_then(Value::as_str) == Some(role) {
+			let mut text = String::new();
+			collect_text(node, &mut text);
+			return Some(text);
+		}
+		node.child_nodes().iter().find_map(|n| text_of(n, role))
+	}
+	const CHILD: &str = "3b3f949c-742c-4ba1-92fc-0f589485e94a";
+	let mut chat = Chat::agy();
+	chat.submit("Check the exit code", Delivery::Interrupt);
+	chat.update_in(
+		"s1",
+		json!({"sessionUpdate": "tool_call", "toolCallId": "call_IS", "name": "invoke_subagent",
+			"title": "Run invoke_subagent", "kind": "other", "status": "completed",
+			"rawInput": {"Prompt": "Run it.", "Role": "Exit checker", "TypeName": "self"}}),
+	);
+	chat.app.transcript.observe(
+		"s1",
+		crate::agy::Update {
+			call:    "call_IS".into(),
+			session: CHILD.into(),
+			status:  crate::model::ToolStatus::Running,
+			steps:   Vec::new(),
+		},
+		1_100,
+	);
+	// A subagent with an ACP session of its own, as Claude's and Codex's have.
+	chat.update_in(
+		"s1",
+		json!({"sessionUpdate": "subagent_update", "sessionId": "child", "title": "Reviewer",
+			"description": "Review it", "state": {"state": "running"}}),
+	);
+	let mut sheet = |session: &str, call: &str| {
+		// agy 1.6.3's request.
+		let request = serde_json::from_value(json!({"sessionId": session, "toolCall": {
+				"toolCallId": call, "name": "run_command", "kind": "execute", "status": "pending",
+				"title": "echo sub-ok; exit 3", "rawInput": {"CommandLine": "echo sub-ok; exit 3"}},
+			"options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+				{"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}))
+		.expect("a permission request");
+		chat
+			.app
+			.event(&mut chat.ui, Event::Permission { id: json!(1), request });
+		chat.app.show_waiting();
+		let node = chat.app.overlays.dialog(DIALOG_ID).expect("the sheet");
+		chat.app.requests.clear(&mut chat.app.overlays);
+		// Tern's notifications read the question alone.
+		assert_eq!(text_of(&node, "omp.ask.question").as_deref(), Some("echo sub-ok; exit 3"));
+		text_of(&node, "omp.ask.from")
+	};
+	let asks = |name: &str| Some(format!("Subagent {name} asks for approval"));
+	assert_eq!(sheet("s1", &format!("{CHILD}:call_RC")), asks("Exit checker"));
+	assert_eq!(sheet("s1", "f8c1212e-8784-402f-8c84-e108523b26f3:call_RC"), asks("f8c1212e"));
+	assert_eq!(sheet("child", "toolu_01"), asks("Reviewer"));
+	assert_eq!(sheet("s1", "call_RC"), None, "the chat's own agent");
+}
+
 /// agy 1.6.1's `session/new` answer, trimmed: Gemini Neon at thinking level
 /// high.
 fn agy_session() -> Value {
@@ -1043,6 +1867,101 @@ fn a_saved_antigravity_model_lands_before_the_launch_prompt() {
 		"session/set_config_option",
 		"session/prompt"
 	]);
+}
+
+#[test]
+fn rewinding_an_antigravity_chat_forks_it_after_the_answer_before_the_prompt() {
+	// What agy 1.6.3 answers `initialize` with, trimmed. Its messages carry
+	// their step as an id since 1.5.28, which also learned to cut there.
+	let init = json!({
+		"protocolVersion": 1,
+		"agentInfo": {"name": "Antigravity ACP Server", "version": "1.6.3"},
+		"agentCapabilities": {"loadSession": true, "sessionCapabilities": {"fork": {}, "resume": {}}},
+	});
+	let rewound = |ids: bool| {
+		let mut chat = Chat::with(init.clone());
+		for (prompt, answer, step) in [("first", "ONE", "step-2"), ("second", "TWO", "step-4")] {
+			chat.submit(prompt, Delivery::Interrupt);
+			let mut chunk = json!({"sessionUpdate": "agent_message_chunk",
+				"content": {"type": "text", "text": answer}});
+			if ids {
+				chunk["messageId"] = json!(step);
+			}
+			let update = serde_json::from_value(chunk).expect("a reply chunk");
+			let note = acp::SessionNotification::new(acp::SessionId::new("s1"), update);
+			chat.app.event(&mut chat.ui, Event::Update(note));
+			chat.answer(Some(prompt), Ok(json!({"stopReason": "end_turn"})));
+		}
+		let second = (0..chat.app.transcript.items().len())
+			.find(|&i| chat.app.transcript.user_text(i) == Some("second"))
+			.expect("the second prompt");
+		chat.app.rewind(second);
+		assert_eq!(chat.app.draft.composer.text, "second");
+		chat
+	};
+
+	let mut chat = rewound(true);
+	let fork = &chat.wire(3)[2];
+	assert_eq!(
+		(&fork["method"], &fork["params"]["sessionId"]),
+		(&json!("session/fork"), &json!("s1"))
+	);
+	assert_eq!(
+		fork["params"]["_meta"]["jetbrains"]["air"]["fork"],
+		json!({"version": 1, "messageId": "step-2", "messageFingerprint": ext::fingerprint("ONE"),
+			"messageOccurrence": 1})
+	);
+	chat.reply(|p| matches!(p, Pending::Fork(_)), Ok(json!({"sessionId": "s2"})));
+	let load = &chat.wire(4)[3];
+	assert_eq!(
+		(&load["method"], &load["params"]["sessionId"]),
+		(&json!("session/load"), &json!("s2"))
+	);
+
+	// agy won't fork a conversation that has run subagents: the messages
+	// before the prompt go along as text.
+	let mut chat = rewound(true);
+	let error = RpcError {
+		code:    -32603,
+		message: "Failed to fork session s1: failed to fork conversation s1: forking is not \
+		          supported for conversations that have invoked subagents"
+			.to_owned(),
+		data:    None,
+	};
+	chat.reply(|p| matches!(p, Pending::Fork(_)), Err(error));
+	assert_eq!(chat.wire(4)[3]["method"], "session/new");
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s3"})));
+	assert_eq!(chat.app.draft.composer.text, "second");
+	let texts: Vec<&str> = (0..chat.app.transcript.items().len())
+		.filter_map(|i| chat.app.transcript.user_text(i))
+		.collect();
+	assert_eq!(texts, ["first"]);
+	assert!(chat.app.transcript.rewind_context(usize::MAX).is_some());
+	assert!(
+		!chat
+			.app
+			.transcript
+			.items()
+			.iter()
+			.any(|item| matches!(item.entry, Entry::Error { .. }))
+	);
+	// The new session counts its steps from the start, so the kept answer's id
+	// names another message there: editing again can't cut at it.
+	chat.submit("second", Delivery::Interrupt);
+	let update = serde_json::from_value(json!({"sessionUpdate": "agent_message_chunk",
+		"messageId": "step-2", "content": {"type": "text", "text": "TWO"}}))
+	.expect("a reply chunk");
+	let note = acp::SessionNotification::new(acp::SessionId::new("s3"), update);
+	chat.app.event(&mut chat.ui, Event::Update(note));
+	chat.answer(Some("second"), Ok(json!({"stopReason": "end_turn"})));
+	let second = (0..chat.app.transcript.items().len())
+		.find(|&i| chat.app.transcript.user_text(i) == Some("second"))
+		.expect("the second prompt");
+	chat.app.rewind(second);
+	assert_eq!(chat.wire(6)[5]["method"], "session/new");
+
+	// An older agy sends no ids to cut at.
+	assert_eq!(rewound(false).wire(3)[2]["method"], "session/new");
 }
 
 #[test]
@@ -1602,14 +2521,20 @@ fn quota_switch_discards_the_pending_answer_and_never_renames_a_reading() {
 			.as_deref(),
 		Some("sun@example.org")
 	);
+	let asked = |chat: &Chat| chat.app.requests.ids(|p| matches!(p, Pending::QuotaStatus));
+	let old = asked(&chat);
+	assert_eq!(old.len(), 1);
 	chat.app.event(&mut chat.ui, auth("moon@example.org"));
 	assert!(chat.app.agent.quota.snapshot.is_none());
-	assert!(
-		!chat
-			.app
-			.requests
-			.in_flight(|p| matches!(p, Pending::QuotaStatus))
-	);
+	let new = asked(&chat);
+	assert_eq!(new.len(), 1, "asked once for the new account");
+	assert_ne!(new, old);
+	let answer = Event::Answer { id: old[0], result: Ok(quota_snapshot(10, 20)) };
+	chat.app.event(&mut chat.ui, answer);
+	assert!(chat.app.agent.quota.snapshot.is_none(), "the old account's answer");
+	// The same account told again changes nothing.
+	chat.app.event(&mut chat.ui, auth("moon@example.org"));
+	assert_eq!(asked(&chat), new);
 	chat.app.event(&mut chat.ui, pushed());
 	assert_eq!(
 		chat
@@ -1659,6 +2584,65 @@ fn signing_out_drops_the_accounts_limits_without_an_auth_push() {
 	chat.app.event(&mut chat.ui, auth(out));
 	sign_out(&mut chat);
 	assert!(chat.app.sign_in.account.is_some());
+}
+
+#[test]
+fn signing_in_asks_for_the_limits_again() {
+	let mut chat = Chat::opened(json!({"protocolVersion":1,"agentCapabilities":{"quota":{}}}));
+	let pushed = QuotaStatus::parse(&quota_snapshot(10, 20)).unwrap();
+	chat.app.event(&mut chat.ui, Event::QuotaStatus(pushed));
+	assert!(chat.app.agent.quota.snapshot.is_some());
+
+	let request = Request {
+		what:   Pending::Authenticate,
+		method: acp::AGENT_METHOD_NAMES.authenticate,
+		params: Value::Null,
+	};
+	chat.app.answer(&mut chat.ui, request, Ok(json!({})));
+	assert!(chat.app.agent.quota.snapshot.is_none(), "it may be another account's");
+	assert!(chat.limit_facts().is_empty());
+	let asked = |sent: &[Value]| {
+		sent
+			.iter()
+			.filter(|m| m["method"] == ext::QUOTA_STATUS)
+			.count()
+	};
+	chat.wire_until(|sent| asked(sent) == 2);
+}
+
+/// The agent may tell the new account only after the sign-in ended, with the
+/// limits asked for already.
+#[test]
+fn an_account_told_after_signing_in_still_gets_its_limits() {
+	let mut chat = Chat::opened(json!({"protocolVersion":1,"agentCapabilities":{"quota":{}}}));
+	let auth = |status: Value| Event::AuthStatus(serde_json::from_value(status).unwrap());
+	let account = |email: &str| json!({"kind":"account","label":"Plan","account":{"email":email}});
+	chat
+		.app
+		.event(&mut chat.ui, auth(account("sun@example.org")));
+	let request = Request {
+		what:   Pending::Authenticate,
+		method: acp::AGENT_METHOD_NAMES.authenticate,
+		params: Value::Null,
+	};
+	chat.app.answer(&mut chat.ui, request, Ok(json!({})));
+	chat
+		.app
+		.event(&mut chat.ui, auth(account("moon@example.org")));
+	chat.reply(|p| matches!(p, Pending::QuotaStatus), Ok(quota_snapshot(10, 20)));
+	let snapshot = chat.app.agent.quota.snapshot.as_ref().expect("the limits");
+	assert_eq!(snapshot.account.as_deref(), Some("moon@example.org"));
+
+	// Signed out, there are none to ask for.
+	chat
+		.app
+		.event(&mut chat.ui, auth(json!({"kind":"none","label":"Not logged in"})));
+	assert!(
+		!chat
+			.app
+			.requests
+			.in_flight(|p| matches!(p, Pending::QuotaStatus))
+	);
 }
 
 #[test]

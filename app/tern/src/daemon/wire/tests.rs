@@ -83,6 +83,7 @@ fn every_message_round_trips_through_a_frame() {
 		window: window.to_owned(),
 		fresh: false,
 		every: false,
+		native: false,
 	};
 	let requests = vec![
 		hello(None, ClientKind::Window, ""),
@@ -94,6 +95,7 @@ fn every_message_round_trips_through_a_frame() {
 			window:   String::new(),
 			fresh:    true,
 			every:    false,
+			native:   true,
 		},
 		Request::Hello {
 			version:  VERSION,
@@ -102,6 +104,7 @@ fn every_message_round_trips_through_a_frame() {
 			window:   String::new(),
 			fresh:    false,
 			every:    true,
+			native:   false,
 		},
 		hello(Some(chain.clone()), ClientKind::Cli, ""),
 		hello(Some(chain.clone()), ClientKind::Cli, "3"),
@@ -188,6 +191,12 @@ fn every_message_round_trips_through_a_frame() {
 		Request::CloseWindow,
 		Request::FollowViewers,
 		Request::Viewed,
+		Request::SessionEnv(BTreeMap::from([
+			(String::from("DISPLAY"), String::from(":0")),
+			(String::from("WAYLAND_DISPLAY"), String::from("wayland-0")),
+			(String::from("XDG_SESSION_TYPE"), String::from("wayland")),
+		])),
+		Request::SessionEnv(BTreeMap::new()),
 		Request::Stop,
 		Request::Upgrade {
 			id:       4,
@@ -339,6 +348,13 @@ fn every_message_round_trips_through_a_frame() {
 		Request::Blobs { pane: 7, ids: Vec::new() },
 		Request::TmuxWindow { pane: 7, window: 3 },
 		Request::TmuxPane { pane: 9 },
+		Request::HistoryPage {
+			pane:       7,
+			before:     1 << 40,
+			max:        1 << 18,
+			generation: 3,
+			request:    5,
+		},
 		Request::Checkout { pane: 7, shown: true },
 		Request::Checkout { pane: u64::MAX, shown: false },
 		Request::Attention { on: true },
@@ -369,6 +385,7 @@ fn every_message_round_trips_through_a_frame() {
 			},
 		},
 		Request::PushRevoke { grant: String::from("EBESExQVFhcYGRobHB0eHw") },
+		Request::ActFor { identity: super::super::identity::Identity::local() },
 		Request::Presence { active: true },
 		Request::Presence { active: false },
 		Request::SharedHosts,
@@ -502,6 +519,7 @@ fn every_message_round_trips_through_a_frame() {
 			top:        1 << 40,
 			more:       true,
 			generation: 3,
+			request:    5,
 		},
 		Reply::Output {
 			pane:   2,
@@ -960,6 +978,7 @@ fn a_hello_written_by_hand_as_raw_protobuf_decodes() {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
+			native:   false,
 		})
 	);
 }
@@ -1087,6 +1106,8 @@ fn omp_messages_round_trip_as_control_traffic() {
 		Err(OmpFailure::Missing),
 		Err(OmpFailure::Start(String::from("denied"))),
 		Err(OmpFailure::Exited(String::from("killed"))),
+		Err(OmpFailure::Failed { status: String::from("exit status: 1") }),
+		Err(OmpFailure::Unread),
 		Err(OmpFailure::Timeout { ms: 5 }),
 		Err(OmpFailure::Status { status: 429, message: String::from("slow down") }),
 		Err(OmpFailure::Lost),
@@ -1259,6 +1280,7 @@ fn unknown_kinds_and_values_are_a_newer_peers_and_garbage_is_malformed() {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
+			native:   false,
 		})),
 	};
 	assert_eq!(Request::decode(newer.encode_to_vec().into()), Err(DecodeError::Unknown));

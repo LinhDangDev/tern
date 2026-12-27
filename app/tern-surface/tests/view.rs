@@ -2251,6 +2251,75 @@ fn shell_streaming_row_splices_preserve_source_spans_and_selection() {
 }
 
 #[test]
+fn shell_running_loop_holds_the_preview_until_the_playhead_leaves_it() {
+	let mut presentation = json!({"running": true, "rows": shell_rows(&[
+		(0, "echo start"),
+		(0, "echo ready"),
+		(0, "for i in 1 2 3:"),
+		(1, "echo a"),
+		(1, "echo b"),
+		(1, "echo c"),
+		(0, "echo finished"),
+		(0, "echo done"),
+	])});
+	presentation["rows"][3]["active"] = json!(true);
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id":"cmd","k":"shell","p":{"presentation": presentation, "preview": {"lines": 6}}}),
+	]);
+	pane.sync();
+	let initial = shell_visible(&mut pane);
+	assert_eq!(initial.last().map(String::as_str), Some("echo c"));
+	let mut step = |from: usize, to: usize| {
+		presentation["rows"][from]["active"] = json!(false);
+		presentation["rows"][to]["active"] = json!(true);
+		pane.frame(json!([["set", "cmd", {"presentation": presentation}]]));
+		pane.sync();
+		elapse(&mut pane, 250.0);
+		shell_visible(&mut pane)
+	};
+	for (from, to) in [(3, 4), (4, 5), (5, 3)] {
+		assert_eq!(step(from, to), initial, "loop step {from} → {to} moved the preview");
+	}
+	assert_eq!(step(3, 7).last().map(String::as_str), Some("echo done"));
+	assert_eq!(step(7, 0), initial, "follow the playhead back above the window");
+}
+
+/// A pin that shortens the view can push the playhead out of it; the preview
+/// then follows it for good instead of ending on another scope's pin.
+#[test]
+fn shell_running_preview_settles_when_a_pin_hides_the_playhead() {
+	let mut presentation = json!({"running": true, "rows": shell_rows(&[
+		(0, "r0"),
+		(0, "r1"),
+		(0, "r2"),
+		(0, "for i in 1 2 3:"),
+		(1, "r4"),
+		(1, "r5"),
+		(0, "r6"),
+		(0, "r7"),
+		(0, "r8"),
+		(0, "r9"),
+		(0, "r10"),
+		(0, "r11"),
+	])});
+	presentation["rows"][6]["active"] = json!(true);
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id":"cmd","k":"shell","p":{"presentation": presentation, "preview": {"lines": 6}}}),
+	]);
+	pane.sync();
+	assert_eq!(all(&pane, ".sf-shell-pins > .sf-shell-row").len(), 1, "the loop's head pins");
+	presentation["rows"][6]["active"] = json!(false);
+	presentation["rows"][9]["active"] = json!(true);
+	pane.frame(json!([["set", "cmd", {"presentation": presentation}]]));
+	pane.sync();
+	elapse(&mut pane, 250.0);
+	assert_eq!(shell_visible(&mut pane), ["r6", "r7", "r8", "r9", "r10", "r11"]);
+	assert!(all(&pane, ".sf-shell-pins > .sf-shell-row").is_empty());
+}
+
+#[test]
 fn shell_running_command_follows_its_playhead_under_at_most_two_pinned_heads() {
 	let mut presentation = shell_presentation(1);
 	presentation["preferences"]["split"] = json!(false);
@@ -5218,6 +5287,44 @@ fn a_command_prop_feeds_copy_command() {
 	assert!(!pane.app.ui.has_class(button, "sf-hidden"));
 	pane.click(button);
 	assert_eq!(pane.view.take(), [Output::Copy { text: "ls -la".into(), node: Some("t".into()) }]);
+}
+
+/// omp's read takes a question after the path (`?q=`), and names the file
+/// itself (`href`) only once it has read it.
+#[test]
+fn a_running_reads_path_opens_the_file_without_its_question() {
+	let opens = |props: Value| {
+		let mut pane = Pane::new();
+		pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "t", "k": "tool", "p": props},
+		]}]]));
+		pane.sync();
+		let head = pane.child(pane.el("t").expect("tool drawn"), "sf-tool-head");
+		let target = pane.child(pane.child(head, "sf-tool-line"), "sf-tool-target");
+		let shown = pane.app.ui.text_content(target);
+		pane.view.take();
+		pane.click(target);
+		let opened = pane.view.take().into_iter().find_map(|out| match out {
+			Output::Open { target, .. } => Some(target),
+			_ => None,
+		});
+		(shown, opened.expect("the path opens"))
+	};
+	let running = |name: &str, target: &str| {
+		opens(json!({"name": name, "target": target, "targetKind": "path", "status": "running"}))
+	};
+	for (target, file) in [
+		("work/shot.png", "work/shot.png"),
+		("work/shot.png?q=Describe a/b, at 10:30", "work/shot.png"),
+		("data.json?q=.a[0]#L3", "data.json"),
+		("src/a.rs:3-9?q=why", "src/a.rs#L3-L9"),
+	] {
+		assert_eq!(running("read", target), (target.to_owned(), file.to_owned()));
+	}
+	assert_eq!(running("write", "a?q=b.txt").1, "a?q=b.txt");
+	let read = json!({"name": "read", "target": "shot.png?q=at 10:30", "targetKind": "path",
+		"status": "done", "href": "file:///w/shot.png"});
+	assert_eq!(opens(read).1, "file:///w/shot.png");
 }
 
 #[test]
@@ -10535,6 +10642,34 @@ fn a_cmd_click_on_a_markdown_link_opens_it() {
 }
 
 #[test]
+fn clicking_spaced_paths_in_markdown_opens_the_whole_path() {
+	for path in ["/home/me/My Docs/notes.txt", r"C:\dev\My Docs\notes.txt"] {
+		let shown = format!("{path}:3:2");
+		let href = format!("{path}#L3C2");
+		for text in [format!("Open \"{shown}\" next."), format!("Open `{shown}` next.")] {
+			let mut pane = Pane::new();
+			pane.plain = true;
+			pane.main(&[json!({"id": "m", "k": "md", "p": {"text": text}})]);
+			let links = pane.app.ui.query_all(".sf-md .sf-link").expect("selector");
+			let [link] = links[..] else {
+				panic!("expected one link for {text:?}")
+			};
+			assert_eq!(pane.app.ui.text_content(link), shown, "{text}");
+			pane.view.take();
+			pane.click(link);
+			pane.sync();
+			assert!(
+				pane
+					.view
+					.take()
+					.contains(&Output::Open { target: href.clone(), mods: Modifiers::default() }),
+				"{text}"
+			);
+		}
+	}
+}
+
+#[test]
 fn plain_links_open_inline_links_on_click_but_not_node_links_or_shift_clicks() {
 	let mut pane = Pane::new();
 	pane.plain = true;
@@ -10732,6 +10867,39 @@ fn a_picker_row_follows_its_item_and_redraws_only_when_its_item_changes() {
 			.as_deref(),
 		Some("a")
 	);
+}
+
+#[test]
+fn two_taps_on_a_phone_picker_row_dont_activate_it_three_times() {
+	let mut pane = Pane::new();
+	pane.phone = true;
+	open_picker(
+		&mut pane,
+		json!({
+			"title": "Snippets", "items": [{"id":"a","label":"Alpha"}, {"id":"b","label":"Beta"}],
+			"selected": "a"
+		}),
+	);
+	pane.pass(600.0);
+	pane.events();
+	let row = all(&pane, "#pk-b")[0];
+	let at = pane.middle(row);
+	for clicks in 1..=2 {
+		pane.app.ui.handle_input(InputEvent::PointerDown {
+			x: at.x,
+			y: at.y,
+			button: PointerButton::Primary,
+			clicks,
+			pointer: crate::support::FINGER,
+			mods: Modifiers::default(),
+		});
+		pane.lift(at);
+		pane.sync();
+		assert_eq!(pane.events(), [
+			json!({"ev":"select", "sf":"s1", "id":"pk", "item":"b"}),
+			json!({"ev":"activate", "sf":"s1", "id":"pk", "item":"b"}),
+		]);
+	}
 }
 
 #[test]
@@ -12565,6 +12733,228 @@ fn a_tabs_strip_selects_through_the_kit_tablist_and_keeps_its_label_spans() {
 	assert_eq!(all(&pane, ".sf-tab"), tabs, "the tabs keep their elements");
 	assert!(pane.app.ui.has_class(tabs[1], "on"));
 	assert_eq!(all(&pane, ".sf-t-muted").len(), 1, "the label spans stay drawn");
+}
+
+/// Re-patching a `tabs` strip must not restore the kit's plain fallback text
+/// into a `label_slot` whose rich spans are unchanged.
+#[test]
+fn tabs_strip_with_multispan_labels_does_not_duplicate_on_repatch() {
+	let mut pane = Pane::new();
+	let items = |count: &str| {
+		json!([
+			{"id": "changing", "label": [{"t": "Count "}, {"t": count, "s": "muted"}]},
+			{"id": "static", "label": [{"t": "Static "}, {"t": "0", "s": "muted"}]},
+			{"id": "styled", "label": [{"t": "Styled", "s": "muted"}]},
+			{"id": "single", "label": [{"t": "Single"}]},
+			{"id": "plain", "label": "Plain"},
+		])
+	};
+	let texts = |pane: &Pane| -> Vec<String> {
+		all(pane, ".sf-tab")
+			.into_iter()
+			.map(|tab| pane.app.ui.text_content(tab))
+			.collect()
+	};
+
+	pane.main(&[json!({"id": "t", "k": "tabs", "p": {
+		"active": "changing",
+		"items": items("1"),
+	}})]);
+	assert_eq!(texts(&pane), ["Count 1", "Static 0", "Styled", "Single", "Plain"]);
+
+	// A second patch with unchanged items must not double any tab's label.
+	pane.frame(json!([["set", "t", {"active": "changing", "items": items("1")}]]));
+	pane.sync();
+	assert_eq!(texts(&pane), ["Count 1", "Static 0", "Styled", "Single", "Plain"]);
+
+	// Updating one multi-span tab leaves the other tabs rendered once.
+	pane.frame(json!([["set", "t", {"active": "static", "items": items("2")}]]));
+	pane.sync();
+	assert_eq!(texts(&pane), ["Count 2", "Static 0", "Styled", "Single", "Plain"]);
+}
+
+/// The jobs sheet with more tabs than its strip fits, `active` selected.
+fn job_tabs(active: &str) -> (Pane, NodeId, Vec<NodeId>) {
+	tabs_strip(active, "omp.jobs.tabs")
+}
+
+/// [`job_tabs`] with the strip mounted under `role`.
+fn tabs_strip(active: &str, role: &str) -> (Pane, NodeId, Vec<NodeId>) {
+	let mut pane = Pane::new();
+	let items: Vec<_> = (0..12)
+		.map(
+			|i| json!({"id": i.to_string(), "label": "Check the release build", "close": "Stop job"}),
+		)
+		.collect();
+	pane.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+	["add", "ov", "layer", null, {"id": "ov", "k": "overlay", "p": {
+		"role": "omp.overlay.jobs", "size": "lg", "modal": true,
+	}, "c": [{"id": "bar", "k": "row", "p": {"role": "omp.jobs.bar"}, "c": [
+		{"id": "strip", "k": "tabs", "p": {"role": role, "items": items, "active": active}}
+	]}]}]]));
+	pane.sync();
+	pane.pass(1_000.0);
+	let strip = all(&pane, ".sf-tabs")[0];
+	let closes = all(&pane, ".kit-tab-close");
+	(pane, strip, closes)
+}
+
+/// Turns the wheel over `strip` and lets it glide out; returns how far that
+/// scrolled the strip. A `precise` one is a trackpad gesture of its own.
+fn wheel_strip(pane: &mut Pane, strip: NodeId, (dx, dy): (f32, f32), precise: bool) -> f32 {
+	let from = pane.app.ui.node(strip).scroll.x;
+	let at = pane.app.ui.rect(strip).raw().center();
+	pane.app.ui.handle_input(InputEvent::Wheel {
+		x: at.x,
+		y: at.y,
+		dx,
+		dy,
+		precise,
+		phase: if precise {
+			ScrollPhase::Began
+		} else {
+			ScrollPhase::None
+		},
+		momentum: ScrollPhase::None,
+		mods: Modifiers::default(),
+	});
+	for _ in 0..40 {
+		pane.pass(16.0);
+	}
+	pane.app.ui.node(strip).scroll.x - from
+}
+
+#[test]
+fn job_tabs_that_overflow_scroll_by_wheel_and_by_finger() {
+	let (mut pane, strip, _) = job_tabs("0");
+	wheel_strip(&mut pane, strip, (200.0, 0.0), true);
+	for precise in [false, true] {
+		for (step, want) in [
+			((40.0, 0.0), 40.0),
+			((0.0, 80.0), 80.0),
+			((0.0, -80.0), -80.0),
+			((40.0, -40.0), 40.0),
+			((-40.0, 60.0), -40.0),
+			((40.0, 40.0), 40.0),
+		] {
+			let by = wheel_strip(&mut pane, strip, step, precise);
+			assert!((by - want).abs() < 1.0, "{step:?}, precise {precise}: scrolled by {by}");
+		}
+	}
+	let from = pane.app.ui.node(strip).scroll.x;
+	let mid = pane.app.ui.rect(strip).raw().center();
+	pane.touch_down(mid);
+	for x in [20.0, 60.0, 120.0] {
+		pane.drag_to(mid - Vec2::new(x, 0.0));
+		pane.pass(16.0);
+	}
+	assert!(pane.app.ui.node(strip).scroll.x > from, "a swipe scrolls the strip");
+}
+
+#[test]
+fn each_trackpad_gesture_over_job_tabs_chooses_its_axis_once() {
+	use ScrollPhase::{Began, Changed, Ended, None};
+	let (mut pane, strip, _) = job_tabs("0");
+	let at = pane.app.ui.rect(strip).raw().center();
+	let mut step = |(dx, dy), phase, momentum, ms| {
+		pane.app.ui.handle_input(InputEvent::Wheel {
+			x: at.x,
+			y: at.y,
+			dx,
+			dy,
+			precise: true,
+			phase,
+			momentum,
+			mods: Modifiers::default(),
+		});
+		pane.pass(ms);
+		pane.app.ui.run_callbacks();
+		pane.app.ui.node(strip).scroll.x
+	};
+	assert_eq!(step((100.0, 0.0), Began, None, 16.0), 100.0);
+	assert_eq!(step((0.0, -30.0), Changed, None, 16.0), 100.0, "a turn midway");
+	assert_eq!(step((0.0, 0.0), Ended, None, 200.0), 100.0);
+	assert_eq!(step((2.0, -30.0), None, Began, 16.0), 102.0, "its momentum");
+	assert_eq!(step((0.0, -32.0), Began, None, 16.0), 70.0, "a new gesture");
+	assert_eq!(step((30.0, 0.0), Changed, None, 16.0), 70.0, "a turn midway");
+
+	// On the web a pause ends the gesture.
+	assert_eq!(step((0.0, 0.0), Began, None, 16.0), 70.0);
+	assert_eq!(step((30.0, 0.0), None, None, 16.0), 100.0);
+	assert_eq!(step((0.0, -30.0), None, None, 200.0), 100.0, "the same gesture");
+	assert_eq!(step((0.0, -30.0), None, None, 16.0), 70.0, "a new one after a pause");
+}
+
+/// A browser reports a mouse's notch as a trackpad step without phases, and a
+/// slow one is shorter than the travel a gesture chooses its axis after.
+#[test]
+fn slow_wheel_notches_in_a_browser_scroll_job_tabs() {
+	let (mut pane, strip, _) = job_tabs("0");
+	let at = pane.app.ui.rect(strip).raw().center();
+	let mut notch = |dx, dy, alt| {
+		pane.app.ui.handle_input(InputEvent::Wheel {
+			x: at.x,
+			y: at.y,
+			dx,
+			dy,
+			precise: true,
+			phase: ScrollPhase::None,
+			momentum: ScrollPhase::None,
+			mods: Modifiers { alt, ..Modifiers::default() },
+		});
+		pane.pass(200.0);
+		pane.app.ui.run_callbacks();
+		pane.app.ui.node(strip).scroll.x
+	};
+	let down: Vec<_> = (0..10).map(|_| notch(0.0, 4.0, false)).collect();
+	assert_eq!(down, [4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0, 40.0]);
+	assert_eq!(notch(0.0, -4.0, false), 36.0, "a notch back");
+	assert_eq!(notch(2.0, -3.0, false), 38.0, "a diagonal nudge goes sideways");
+	assert_eq!(notch(0.0, 4.0, true), 58.0, "⌥ scrolls faster");
+}
+
+#[test]
+fn a_tabs_strip_takes_a_vertical_wheel_only_while_it_holds_the_jobs_role() {
+	for mounted in ["omp.jobs.tabs", "omp.ask.questions"] {
+		let (mut pane, strip, _) = tabs_strip("0", mounted);
+		for role in ["omp.ask.questions", "omp.jobs.tabs", "omp.ask.questions"] {
+			pane.frame(json!([["set", "strip", {"role": role}]]));
+			pane.sync();
+			// Scrolls sideways under either role, so only the wheel tells them
+			// apart.
+			pane.app.ui.set_style(strip, "overflow-x:auto");
+			pane.pass(16.0);
+			assert!(pane.app.ui.user_scrollable(strip)[0], "{role} overflows");
+			let by = wheel_strip(&mut pane, strip, (0.0, 40.0), false);
+			let want = if role == "omp.jobs.tabs" { 40.0 } else { 0.0 };
+			assert!((by - want).abs() < 1.0, "mounted as {mounted}, now {role}: scrolled by {by}");
+		}
+	}
+}
+
+#[test]
+fn a_selected_job_tab_scrolls_clear_of_the_fading_ends() {
+	let clear = |pane: &mut Pane, strip: NodeId, close: NodeId| {
+		let (r, last) = (pane.app.ui.rect(strip).raw(), pane.app.ui.rect(close).raw());
+		assert!(last.x > r.x && last.x + last.w <= r.x + r.w - 15.5, "{last:?} in {r:?}");
+	};
+	let (mut pane, strip, closes) = job_tabs("0");
+	pane.frame(json!([["set", "strip", {"active": "11"}]]));
+	pane.sync();
+	clear(&mut pane, strip, closes[11]);
+	let (mut pane, strip, closes) = job_tabs("11");
+	clear(&mut pane, strip, closes[11]);
+}
+
+#[test]
+fn no_scrollbar_takes_a_press_on_a_job_tab() {
+	let (mut pane, strip, _) = job_tabs("0");
+	let (r, tab) = (pane.app.ui.rect(strip).raw(), all(&pane, ".sf-tab")[1]);
+	let t = pane.app.ui.rect(tab).raw();
+	let at = Vec2::new(t.center().x, (t.y + t.h).min(r.y + r.h) - 3.0);
+	pane.press(at, 1);
+	pane.release(at);
+	assert_eq!(pane.events(), [json!({"ev": "select", "id": "strip", "item": "1", "sf": "s1"})]);
 }
 
 #[test]
@@ -17010,6 +17400,266 @@ fn ran(id: &str, intent: &str, status: &str) -> Value {
 	call
 }
 
+/// An omp read call with the intent "Look". `props` override the defaults
+/// (`null` removes one); `body` gives it output to unfold.
+fn read_call(props: &Value, body: bool) -> Value {
+	let mut p = json!({"role": "omp.tool.read", "name": "read", "title": "Read",
+		"intent": "Look", "status": "done", "targetKind": "path"});
+	for (key, value) in props.as_object().expect("props") {
+		if value.is_null() {
+			p.as_object_mut().expect("props").remove(key);
+		} else {
+			p[key] = value.clone();
+		}
+	}
+	let mut call = json!({"id": "t0", "k": "tool", "p": p});
+	if body {
+		call["c"] = json!([{"id": "t0.output", "k": "ansi", "p": {"text": "ok"}}]);
+	}
+	call
+}
+
+/// A pane with a finished run: the [`read_call`] and a bash call, each folded
+/// to its line.
+fn folded_read(props: &Value, body: bool) -> Pane {
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why is it so?"}}),
+		read_call(props, body),
+		bash("t1", "Test it", "done"),
+		answer("a"),
+	]);
+	pane.pass(FOLDED_MS);
+	pane.view.take();
+	pane
+}
+
+/// The element holding the target's text on the line of step `text`.
+fn line_target(pane: &Pane, text: &str) -> NodeId {
+	let row = pane.child(work_line(pane, text), "sf-work-row");
+	let cmd = pane.child(row, "sf-work-cmd");
+	pane
+		.app
+		.ui
+		.children(cmd)
+		.first()
+		.copied()
+		.expect("missing inner command span")
+}
+
+/// Hovers `el` near its left edge, then clicks there holding `mods`.
+fn hover_and_click(pane: &mut Pane, el: NodeId, mods: Modifiers) {
+	let r = pane.app.ui.rect(el).raw();
+	pane.move_to(Vec2::new(r.x + 4.0, r.center().y));
+	pane.app.ui.update(pane.now);
+	pane.click_with(el, mods);
+	pane.sync();
+}
+
+/// Takes the queued outputs and returns the files they ask the host to open.
+fn take_opened(pane: &mut Pane) -> Vec<(String, Modifiers)> {
+	pane
+		.view
+		.take()
+		.into_iter()
+		.filter_map(|out| match out {
+			Output::Open { target, mods } => Some((target, mods)),
+			_ => None,
+		})
+		.collect()
+}
+
+#[test]
+fn clicking_the_path_of_a_failed_read_without_a_body_opens_the_file() {
+	let props = json!({"status": "error", "target": "work/shot.png",
+		"note": "Vision model returned no text output."});
+	let mut pane = folded_read(&props, false);
+	let line = work_line(&pane, "Look");
+	assert_eq!(attr_of(&pane, line, "role"), None, "the line itself is no button");
+	let path = line_target(&pane, "Look");
+	assert_eq!(pane.app.ui.text_content(path), "work/shot.png");
+	let mods = Modifiers { primary: true, ..Modifiers::default() };
+	for mods in [Modifiers::default(), mods] {
+		hover_and_click(&mut pane, path, mods);
+		assert_eq!(take_opened(&mut pane), [("work/shot.png".to_owned(), mods)]);
+	}
+	let text = pane.child(pane.child(line, "sf-work-row"), "sf-work-text");
+	hover_and_click(&mut pane, text, Modifiers::default());
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(folds(&pane, "t0"));
+}
+
+#[test]
+fn clicking_the_path_opens_the_file_and_the_rest_of_the_line_toggles_the_step() {
+	let mut pane = folded_read(&json!({"target": "src/a.rs"}), true);
+	let path = line_target(&pane, "Look");
+	hover_and_click(&mut pane, path, Modifiers::default());
+	assert_eq!(take_opened(&mut pane), [("src/a.rs".to_owned(), Modifiers::default())]);
+	assert!(folds(&pane, "t0"), "clicking the path leaves the step folded");
+	// The empty space right of the path belongs to the line.
+	let line = work_line(&pane, "Look");
+	let row = pane.child(line, "sf-work-row");
+	let end = pane.app.ui.rect(path).raw().max().x;
+	let beside = Vec2::new(end + 20.0, pane.middle(row).y);
+	pane.move_to(beside);
+	pane.app.ui.update(pane.now);
+	pane.press(beside, 1);
+	pane.release(beside);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert!(!folds(&pane, "t0"));
+	let text = pane.child(row, "sf-work-text");
+	hover_and_click(&mut pane, text, Modifiers::default());
+	pane.pass(FOLDED_MS);
+	assert!(folds(&pane, "t0"));
+	assert_eq!(take_opened(&mut pane), []);
+}
+
+#[test]
+fn the_path_on_a_folded_line_opens_the_same_file_as_its_card() {
+	for (props, file) in [
+		(json!({"target": "shot.png?q=Describe a/b, at 10:30"}), "shot.png"),
+		(json!({"target": "src/a.rs:3-9?q=why"}), "src/a.rs#L3-L9"),
+		(json!({"target": "src/a.rs:3-9"}), "src/a.rs#L3-L9"),
+		(json!({"target": "src/a.rs", "meta": [":12"]}), "src/a.rs#L12"),
+		(json!({"target": "a.rs:7", "href": "file:///w/a.rs"}), "file:///w/a.rs#L7"),
+		(json!({"target": "a?q=b.txt", "name": "write"}), "a?q=b.txt"),
+		// Without a `name`, the role names the tool; with both, `name` wins.
+		(json!({"target": "shot.png?q=why", "name": null}), "shot.png"),
+		(json!({"target": "a?q=b.txt", "name": null, "role": "omp.tool.write"}), "a?q=b.txt"),
+		(json!({"target": "a.txt?q=why", "role": "omp.tool.write"}), "a.txt"),
+	] {
+		// The card, before its run folds.
+		let mut pane = Pane::new();
+		pane.main(&[read_call(&props, false)]);
+		let head = pane.child(pane.el("t0").expect("drawn"), "sf-tool-head");
+		let target = pane.child(pane.child(head, "sf-tool-line"), "sf-tool-target");
+		pane.click(target);
+		assert_eq!(
+			take_opened(&mut pane),
+			[(file.to_owned(), Modifiers::default())],
+			"card: {props}"
+		);
+
+		let mut pane = folded_read(&props, false);
+		let path = line_target(&pane, "Look");
+		assert_eq!(pane.app.ui.text_content(path), props["target"].as_str().expect("target"));
+		hover_and_click(&mut pane, path, Modifiers::default());
+		assert_eq!(
+			take_opened(&mut pane),
+			[(file.to_owned(), Modifiers::default())],
+			"line: {props}"
+		);
+	}
+}
+
+#[test]
+fn a_folded_line_without_a_path_target_has_no_link() {
+	for props in [
+		json!({"target": "fn main", "targetKind": "query"}),
+		json!({"target": "3 files", "targetKind": "text"}),
+		json!({"target": "make all", "targetKind": "command"}),
+		json!({"target": "src/a.rs", "command": "cat src/a.rs"}),
+	] {
+		let mut pane = folded_read(&props, true);
+		let target = line_target(&pane, "Look");
+		assert_eq!(attr_of(&pane, target, "role"), None, "{props}");
+		assert_eq!(attr_of(&pane, target, "tabindex"), None, "{props}");
+		hover_and_click(&mut pane, target, Modifiers::default());
+		pane.pass(FOLDED_MS);
+		assert_eq!(take_opened(&mut pane), [], "{props}");
+		assert!(!folds(&pane, "t0"), "{props}");
+	}
+}
+
+#[test]
+fn a_blank_path_target_is_no_link_on_the_line_or_the_card() {
+	let is_link = |pane: &Pane, el| {
+		attr_of(pane, el, "role").is_some() || attr_of(pane, el, "tabindex").is_some()
+	};
+	for target in ["", "  "] {
+		let props = json!({"target": target, "href": "file:///w/a.rs"});
+		let mut pane = Pane::new();
+		pane.main(&[read_call(&props, false)]);
+		let card = with_class(&pane, "sf-tool-target")
+			.into_iter()
+			.any(|el| is_link(&pane, el));
+
+		let pane = folded_read(&props, false);
+		let line = is_link(&pane, line_target(&pane, "Look"));
+		assert_eq!((card, line), (false, false), "(card, line) for {target:?}");
+	}
+}
+
+#[test]
+fn enter_and_space_on_the_path_open_the_file_without_toggling_the_step() {
+	let mut pane = folded_read(&json!({"target": "src/a.rs"}), true);
+	let path = line_target(&pane, "Look");
+	assert_eq!(attr_of(&pane, path, "role").as_deref(), Some("button"));
+	let shown = |pane: &mut Pane| {
+		pane.pass(FOLDED_MS);
+		let cmd = pane.app.ui.parent(path).expect("in the line");
+		let style = pane.app.ui.node(cmd).style();
+		style.computed.number(Property::Opacity) != Some(0.0)
+	};
+	assert!(!shown(&mut pane), "hidden beside the intent");
+	let line = work_line(&pane, "Look");
+	pane.app.ui.focus(line);
+	pane.key(stencil_ui::Key::Tab);
+	assert_eq!(pane.app.ui.focused(), Some(path), "Tab goes from the line to its path");
+	assert!(shown(&mut pane), "visible once focused");
+	assert_eq!(pane.app.ui.accessibility_tree(None).focus, stencil_ui::a11y::node_id(path));
+	for key in [stencil_ui::Key::Enter, stencil_ui::Key::Space] {
+		pane.key(key);
+		pane.sync();
+		assert_eq!(take_opened(&mut pane), [("src/a.rs".to_owned(), Modifiers::default())]);
+		assert!(folds(&pane, "t0"));
+	}
+	let line = work_line(&pane, "Look");
+	pane.app.ui.focus(line);
+	pane.key(stencil_ui::Key::Enter);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(!folds(&pane, "t0"), "Enter on the line unfolds the step");
+}
+
+#[test]
+fn tapping_where_the_path_is_hidden_toggles_the_step() {
+	// Touch has no hover, so a line that shows its intent keeps the path hidden.
+	let mut pane = folded_read(&json!({"target": "src/a.rs"}), true);
+	let at = pane.middle(line_target(&pane, "Look"));
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(!folds(&pane, "t0"));
+}
+
+#[test]
+fn tapping_an_always_visible_path_opens_the_file_and_tapping_the_title_toggles_the_step() {
+	// Without an intent the path is always shown (`.sf-work-line.bare`), so a
+	// tap on it opens the file without unfolding; tapping the title unfolds the
+	// step.
+	let mut pane = folded_read(&json!({"intent": null, "target": "src/a.rs"}), true);
+	let line = work_line(&pane, "Read");
+	let at = pane.middle(line_target(&pane, "Read"));
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), [("src/a.rs".to_owned(), Modifiers::default())]);
+	assert!(folds(&pane, "t0"));
+
+	let title = pane.child(pane.child(line, "sf-work-row"), "sf-work-text");
+	let at = pane.middle(title);
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(!folds(&pane, "t0"));
+}
+
 /// omp's thought `id` in `role` (`omp.thinking`, or `omp.thinking.live`
 /// while it streams), a second long, its body `text`.
 fn thought(id: &str, role: &str, text: &str) -> Value {
@@ -17637,6 +18287,123 @@ fn a_toast_between_steps_splits_no_run_and_still_shows_once_the_run_folds() {
 	]);
 	assert_eq!(with_class(&pane, "sf-work-head").len(), 1, "the toast splits no run");
 	assert_eq!(toasts(&pane).len(), 1, "it shows over the view all the same");
+}
+
+/// Calls as omp sends those of one reply with `display.toolActivity: concise`:
+/// in one gapless column.
+fn compact(id: &str, calls: &[Value]) -> Value {
+	json!({"id": id, "k": "col", "p": {"role": "omp.compact", "gap": "none"}, "c": calls})
+}
+
+/// The head and lines stand inside the column, which the window drops once
+/// scrolled away.
+#[test]
+fn a_packed_runs_head_and_lines_come_back_with_its_column() {
+	let bash = |id: &str, title: &str| {
+		json!({"id": id, "k": "tool", "p": {
+			"role": "omp.tool.bash", "title": title, "status": "done", "took": 2000
+		}})
+	};
+	let mut nodes = vec![compact("c", &[bash("t1", "Build it"), bash("t2", "Test it")])];
+	nodes.extend((0..200).map(
+		|i| json!({"id": format!("a{i}"), "k": "md", "p": {"text": format!("Answer {i}\n\nLine two.")}}),
+	));
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.clip(240.0);
+	pane.main(&nodes);
+	let shown =
+		|pane: &Pane| ["sf-work-head", "sf-work-line"].map(|class| with_class(pane, class).len());
+	let first = shown(&pane);
+	assert_eq!(first[0], 1, "{first:?}");
+	pane.scroll_end();
+	pane.fit();
+	assert_eq!(shown(&pane), [0, 0], "scrolled away");
+	pane.scroll_to(0.0);
+	pane.fit();
+	assert_eq!(shown(&pane), first, "scrolled back");
+}
+#[test]
+fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
+	// The lines sit in the column, before the call each stands for.
+	let lines = |pane: &Pane| {
+		let text = |line| pane.child_text(pane.child(line, "sf-work-row"), "sf-work-text");
+		let lines = with_class(pane, "sf-work-line").into_iter();
+		lines.map(|line| (text(line), line)).collect::<Vec<_>>()
+	};
+	let texts = |pane: &Pane| {
+		lines(pane)
+			.into_iter()
+			.map(|(text, _)| text)
+			.collect::<Vec<_>>()
+	};
+	let mut lint = bash("t2", "Lint it", "running");
+	lint["c"] = json!([{"id": "t2.out", "k": "text", "p": {"text": "No warnings."}}]);
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+		bash("t0", "Build it", "done"),
+		compact("c", &[
+			bash("t1", "Test it", "done"),
+			json!({"id": "n1", "k": "text", "p": {"role": "omp.tool.spotlight",
+				"text": "spotlight: saved 1.2K toks"}}),
+			lint,
+		]),
+	]);
+	assert_eq!(with_class(&pane, "sf-work-head").len(), 1, "the column splits no run");
+	assert_eq!(texts(&pane), ["Build it", "Test it"]);
+	// A call that joins the column is a step too, and so is what follows it.
+	pane.frame(json!([
+		["set", "t2", {"status": "done"}],
+		["add", "t3", "c", null, bash("t3", "Ship it", "done")],
+		["add", "t4", "main", null, bash("t4", "Watch it", "done")],
+		["add", "a", "main", null, answer("a")],
+	]));
+	pane.sync();
+	// The call that showed whole closes before it folds.
+	pane.pass(FOLDED_MS);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(with_class(&pane, "sf-work-head").len(), 1);
+	assert_eq!(texts(&pane), ["Build it", "Test it", "Lint it", "Ship it", "Watch it"]);
+	for id in ["t0", "t1", "n1", "t2", "t3", "t4"] {
+		assert!(folds(&pane, id), "{id} folds with its run");
+	}
+	// A line opens its own call and no other of the column.
+	let (_, line) = lines(&pane).swap_remove(2);
+	pane.click(line);
+	assert!(!folds(&pane, "t2") && folds(&pane, "t1") && folds(&pane, "t3"));
+	// Folded to its head, the run leaves nothing of the column.
+	pane.finished = true;
+	pane.click(line);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert!(texts(&pane).is_empty());
+}
+
+#[test]
+fn a_line_asks_for_the_body_its_call_holds_back() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let mut held = bash("t0", "Build it", "done");
+	held["p"]["collapsible"] = json!(true);
+	held["p"]["collapsed"] = json!(true);
+	pane.main(&[held, bash("t1", "Test it", "done"), answer("a")]);
+	let line = work_line(&pane, "Test it");
+	pane.click(line);
+	assert_eq!(pane.events(), Vec::<Value>::new(), "it has no more to show");
+	let line = work_line(&pane, "Build it");
+	pane.click(line);
+	pane.sync();
+	assert_eq!(pane.events(), [json!({"ev": "toggle", "id": "t0", "collapsed": false, "sf": "s1"})]);
+	// The body the program sends shows under the line.
+	pane.frame(json!([
+		["set", "t0", {"collapsed": false}],
+		["add", "t0.out", "t0", null, {"id": "t0.out", "k": "text", "p": {"text": "No warnings."}}],
+	]));
+	pane.sync();
+	assert!(!folds(&pane, "t0") && pane.el("t0.out").is_some());
 }
 
 #[test]

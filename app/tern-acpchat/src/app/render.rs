@@ -37,6 +37,18 @@ impl App {
 		}
 	}
 
+	/// Uploads what the open subagent looked at. The loop comes back for the
+	/// rest, taking keys and the agent's events in between.
+	fn show_pictures(&mut self, ui: &mut Ui) {
+		if let Some((call, _)) = &self.screen.child
+			&& self
+				.transcript
+				.show_pictures(call, &mut |bytes, mime| ui.blob(bytes, mime))
+		{
+			self.screen.dirty = true;
+		}
+	}
+
 	/// Renders the whole view (only while the surface is open) and moves
 	/// the caret to the field that should hold it.
 	pub(super) fn render(&mut self, ui: &mut Ui) {
@@ -44,6 +56,7 @@ impl App {
 		if !ui.tern.is_open(ui.sf) {
 			return;
 		}
+		self.show_pictures(ui);
 		let child = self
 			.screen
 			.child
@@ -159,7 +172,7 @@ impl App {
 				effort,
 				mode,
 				context: usage.map(|u| (u.used, u.size)),
-				cost: usage.and_then(|u| u.cost.as_ref()),
+				cost: self.transcript.session.cost.as_ref(),
 				ghost: &ghost,
 				folded: child.is_none() && self.overlays.folded(),
 			},

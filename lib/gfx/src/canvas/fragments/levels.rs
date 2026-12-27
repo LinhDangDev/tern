@@ -546,6 +546,8 @@ impl Fragments {
 		let views = if f.hoists { &none } else { views };
 		let recorded = f.render(sh, device, views, id, recording, (out.encoding, &mut out.open));
 		out.passes += recorded.passes;
+		out.filter_passes += recorded.filter_passes;
+		out.backdrop_passes += recorded.backdrop_passes;
 		out.draws += recorded.draws;
 		out.replayed += u32::from(recorded.replayed);
 		out.upload_failed |= recorded.upload_failed;
@@ -646,6 +648,18 @@ impl Fragments {
 	#[cfg(any(windows, target_os = "linux"))]
 	pub(crate) fn in_flight(&self) -> bool {
 		self.ahead.as_ref().is_some_and(|flight| !flight.is_done())
+	}
+
+	/// Whether the courier is still on what [`Self::submit_ahead`] or
+	/// [`Self::show_ahead`] handed it, which [`Self::land`] would wait for:
+	/// `wake` then runs once it is done ([`Flight::when_done`]). Never
+	/// blocks.
+	#[cfg(native)]
+	pub(crate) fn when_landed(&self, wake: impl FnOnce() + Send + 'static) -> bool {
+		self
+			.ahead
+			.as_ref()
+			.is_some_and(|flight| flight.when_done(wake))
 	}
 
 	/// Returns once the passes [`Self::submit_ahead`] handed to the courier
@@ -868,6 +882,8 @@ impl Fragments {
 				self.map.insert(id, frag);
 				out.closed.extend(commands);
 				out.passes += recorded.passes;
+				out.filter_passes += recorded.filter_passes;
+				out.backdrop_passes += recorded.backdrop_passes;
 				out.draws += recorded.draws;
 				out.replayed += u32::from(recorded.replayed);
 				out.upload_failed |= recorded.upload_failed;
@@ -884,21 +900,24 @@ impl Fragments {
 	/// reference of the frame drew stay unplanned, their targets and caches
 	/// kept for when they show again (their multisampled shadows dropped:
 	/// the next plan loads from the target), but only within the budget of
-	/// [`Self::trim`].
-	pub(crate) fn end_frame(&mut self, sh: &Shared, frame: u64, evict: bool) {
+	/// [`Self::trim`]. `at`: when the frame was handed over.
+	pub(crate) fn end_frame(&mut self, sh: &Shared, frame: u64, at: Instant, evict: bool) {
 		// Ending a frame frees its targets for the next plan, which a
 		// submission still to come could yet draw into.
 		#[cfg(native)]
 		debug_assert!(self.ahead.is_none(), "a frame ends once its passes are submitted");
 		let graph = &mut self.scheduling.graph;
-		let now = evict.then(Instant::now);
-		let previous = now.and_then(|now| graph.last_window.replace(now));
+		let previous = if evict {
+			graph.last_window.replace(at)
+		} else {
+			None
+		};
 		let changed = evict && std::mem::take(&mut graph.membership_changed);
 		for (&id, f) in &mut self.map {
 			if f.planned == frame {
-				f.canvas.end_frame(sh, frame);
+				f.canvas.end_frame(sh, frame, at);
 			} else {
-				f.canvas.age_pool(sh, frame);
+				f.canvas.age_pool(sh, frame, at);
 			}
 			if changed {
 				let visible = graph.visible.contains(&id);
@@ -914,8 +933,15 @@ impl Fragments {
 				f.canvas.drop_shadows();
 			}
 		}
-		if let Some(now) = now {
-			self.trim(sh, now);
+		if evict {
+			self.trim(sh, Instant::now());
+		}
+	}
+
+	/// [`Canvas::rest`] for every canvas. Between frames.
+	pub(crate) fn rest(&mut self, sh: &Shared, since: Instant) {
+		for f in self.map.values_mut() {
+			f.canvas.rest(sh, since);
 		}
 	}
 
@@ -996,7 +1022,7 @@ impl Fragments {
 					hidden_s = now.saturating_duration_since(h.shown).as_secs_f64(),
 					"fragment canvas dropped"
 				);
-				f.canvas.recycle_into(&sh.recycler);
+				f.canvas.recycle_into(&sh.recycler, h.shown);
 			}
 		}
 	}
@@ -1066,7 +1092,7 @@ impl Fragments {
 		if let Some(mut f) = self.map.remove(&id) {
 			self.views.remove(id);
 			tracing::debug!(?id, bytes = f.canvas.resident_bytes(), "fragment canvas removed");
-			f.canvas.recycle_into(&sh.recycler);
+			f.canvas.recycle_into(&sh.recycler, Instant::now());
 		}
 	}
 }

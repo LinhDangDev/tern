@@ -157,6 +157,24 @@ def chunks(body: bytes, limit: int) -> Iterator[bytes]:
         start = end
 
 
+def _head(verb: str, params: Sequence[tuple[str, str]]) -> tuple[bytes, bytes]:
+    """`verb` and `params` as framed; raises `ValueError` for a byte the framing does not allow.
+
+    An ESC there would end the message early and leave the rest to the terminal
+    as escape sequences.
+    """
+    name = verb.encode("utf-8")
+    if not name or not all(_value_byte(b) for b in name):
+        raise ValueError(f"invalid verb {verb!r}")
+    head = bytearray()
+    for key, value in params:
+        segment = f"{key}={value}".encode()
+        if _parameter(segment) != (key, value):
+            raise ValueError(f"invalid parameter {key!r}={value!r}: a value is printable ASCII without spaces or ';'")
+        head += segment + b";"
+    return name, bytes(head)
+
+
 def encode(
     verb: str,
     body: bytes,
@@ -168,20 +186,21 @@ def encode(
     """Frames one message as APC strings, chunked when `body` is over `limit`.
 
     `chunk` is the chunk id, or a function giving one; it is used only when
-    the body has to be chunked.
+    the body has to be chunked. Raises `ValueError` when the verb, a parameter
+    or the chunk id holds a byte that the framing does not allow.
     """
-    head = "".join(f"{k}={v};" for k, v in params).encode("ascii")
-    prefix = b"\x1b_tsp;" + verb.encode("ascii") + b";"
+    name, head = _head(verb, params)
+    prefix = b"\x1b_tsp;" + name + b";"
     if len(body) <= limit:
         return prefix + head + body + ST
-    cid = (chunk() if callable(chunk) else chunk).encode("ascii")
+    _, cid = _head(verb, (("c", chunk() if callable(chunk) else chunk),))
     pieces = list(chunks(body, limit))
     out = bytearray()
     for i, piece in enumerate(pieces):
         out += prefix
         if i == 0:
             out += head
-        out += b"c=" + cid + b";"
+        out += cid
         if i < len(pieces) - 1:
             out += b"m=1;"
         out += piece + ST
@@ -294,11 +313,13 @@ def blob(data: bytes, mime: str | None = None) -> Outgoing:
     """A blob (`b`): body standard base64, `mime` the only parameter.
 
     The id is not sent (Tern hashes the bytes); see `blob_id`.
-    Raises `ValueError` for more than 16 MiB.
+    Raises `ValueError` for more than 16 MiB, or a `mime` that is not printable
+    ASCII without spaces or `;`.
     """
     if len(data) > MAX_BLOB:
         raise ValueError(f"blob of {len(data)} bytes is over {MAX_BLOB}")
     params = (("mime", mime),) if mime is not None else ()
+    _head("b", params)
     return Outgoing("b", base64.b64encode(data).decode("ascii"), params)
 
 
