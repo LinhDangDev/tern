@@ -385,7 +385,7 @@ const DEFAULT_SETTINGS: UiSettings = {
    toolPreviewLines: DEFAULT_TOOL_PREVIEW_LINES,
    showRate: true,
    showUsage: true,
-   syncAgySettings: true,
+   syncAgySettings: false,
    autoApprovePermissions: false,
    recentCommands: [],
    permissionStyle: 'inline',
@@ -687,7 +687,7 @@ export class AgyOmpApp {
 
          if (this.opts.initialModel) {
             await this.selectModel(this.opts.initialModel, false).catch(() => {});
-         } else if (this.settings.syncAgySettings !== false && this.savedAgyModel) {
+         } else if (this.settings.syncAgySettings === true && this.savedAgyModel) {
             await this.selectModel(this.savedAgyModel, false).catch(() => {});
          }
          const targetMode =
@@ -970,7 +970,7 @@ export class AgyOmpApp {
    }
 
    private persistDefaultModelToAgySettings(): void {
-      if (this.settings.syncAgySettings === false) return;
+      if (this.settings.syncAgySettings !== true) return;
       const formatted = formatAgySettingsModelName(this.getModelLabel(), this.getEffortLabel());
       if (!formatted || formatted === 'Antigravity') return;
       this.savedAgyModel = formatted;
@@ -2679,7 +2679,7 @@ export class AgyOmpApp {
       const prevEffort =
          typeof prevEffortOpt?.currentValue === 'string' ? prevEffortOpt.currentValue : undefined;
       const targetModel =
-         prevModelId || (this.settings.syncAgySettings !== false ? this.savedAgyModel : undefined);
+         prevModelId || (this.settings.syncAgySettings === true ? this.savedAgyModel : undefined);
       const targetMode = this.settings.defaultMode ?? this.getCurrentModeId();
       try {
          const res = await this.acp.forkSession(this.sessionId, this.opts.cwd);
@@ -2712,7 +2712,7 @@ export class AgyOmpApp {
       const prevEffort =
          typeof prevEffortOpt?.currentValue === 'string' ? prevEffortOpt.currentValue : undefined;
       const targetModel =
-         prevModelId || (this.settings.syncAgySettings !== false ? this.savedAgyModel : undefined);
+         prevModelId || (this.settings.syncAgySettings === true ? this.savedAgyModel : undefined);
       const prevSessionId = this.sessionId;
       this.overlay = { type: 'none' };
       this.items = [];
@@ -3588,7 +3588,7 @@ export class AgyOmpApp {
       }
 
       if (itemId === 'ui:syncAgySettings') {
-         this.settings.syncAgySettings = value === null ? true : Boolean(value);
+         this.settings.syncAgySettings = value === null ? false : Boolean(value);
       } else if (itemId === 'ui:permissionStyle') {
          this.settings.permissionStyle = value === 'modal' ? 'modal' : 'inline';
       } else if (itemId === 'ui:autoApprovePermissions') {
