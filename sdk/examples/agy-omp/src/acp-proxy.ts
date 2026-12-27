@@ -17,6 +17,7 @@
 import { checkAgyAuthStatus, runAgyLogin, runAgyLogout } from './acp/agy-auth.ts';
 import type { AgyOrchestratorConfig } from './acp/agy-settings.ts';
 import {
+   computeModelRestorePlan,
    defaultOrchestratorConfig,
    formatAgySettingsModelName,
    formatOrchestratorSummary,
@@ -26,7 +27,6 @@ import {
    ORCHESTRATOR_PRESETS,
    readAgyCliSettings,
    readOrchestratorConfig,
-   resolveAcpModelTarget,
    updateAgyCliSettings,
 } from './acp/agy-settings.ts';
 import { fetchAgyUsage, formatUsageMarkdown } from './acp/agy-usage.ts';
@@ -1122,6 +1122,51 @@ export class AgyAcpProxy {
       }
    }
 
+   private async applySavedModelToTrack(track: SessionTrack): Promise<void> {
+      const savedModel = this.readSavedModel();
+      const plan = computeModelRestorePlan(
+         typeof savedModel === 'string' ? savedModel : undefined,
+         track.rawConfigOptions,
+         track.legacyModels
+      );
+      if (!plan) return;
+
+      try {
+         if (plan.modelValue) {
+            const sw = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
+               'session/set_config_option',
+               {
+                  sessionId: track.upstreamSessionId,
+                  configId: plan.modelConfigId,
+                  value: plan.modelValue,
+               }
+            );
+            if (sw?.configOptions) {
+               this.updateTrackConfig(track, sw.configOptions);
+            }
+         }
+         if (plan.thoughtLevel) {
+            const effOpt =
+               track.rawConfigOptions.find(o => o.category === 'thought_level') ??
+               track.rawConfigOptions.find(o => o.id === plan.effortConfigId);
+            if (effOpt && String(effOpt.currentValue) !== plan.thoughtLevel) {
+               const effSw = await this.requestUpstream<{
+                  configOptions?: AcpConfigOption[];
+               }>('session/set_config_option', {
+                  sessionId: track.upstreamSessionId,
+                  configId: effOpt.id,
+                  value: plan.thoughtLevel,
+               }).catch(() => null);
+               if (effSw?.configOptions) {
+                  this.updateTrackConfig(track, effSw.configOptions);
+               }
+            }
+         }
+      } catch {
+         // keep server default if saved model is unavailable
+      }
+   }
+
    private async handleSessionNew(
       clientId: JsonRpcId,
       params: Record<string, unknown>
@@ -1133,48 +1178,7 @@ export class AgyAcpProxy {
       const track = this.registerSession(sid, cwd, res, params);
 
       // Auto-apply saved default model from `~/.gemini/antigravity-cli/settings.json` (e.g. "Orchestrator (Neon)")
-      const savedModel = this.readSavedModel();
-      if (savedModel) {
-         const resolved = resolveAcpModelTarget(
-            savedModel,
-            track.rawConfigOptions,
-            track.legacyModels
-         );
-         if (resolved.modelValue && resolved.modelValue !== track.currentModelValue) {
-            try {
-               const sw = await this.requestUpstream<{ configOptions?: AcpConfigOption[] }>(
-                  'session/set_config_option',
-                  { sessionId: sid, configId: 'model', value: resolved.modelValue }
-               );
-               if (sw?.configOptions) {
-                  this.updateTrackConfig(track, sw.configOptions);
-               }
-            } catch {
-               // keep server default if saved model is unavailable
-            }
-         }
-         // Effort is independent of the model switch: a session already on the saved
-         // model can still start at a different thinking level.
-         if (resolved.thoughtLevel) {
-            const effOpt =
-               track.rawConfigOptions.find(o => o.category === 'thought_level') ??
-               track.rawConfigOptions.find(
-                  o => /(effort|thought|reason)/i.test(o.id) && o.type === 'select'
-               );
-            if (effOpt && String(effOpt.currentValue) !== resolved.thoughtLevel) {
-               const effSw = await this.requestUpstream<{
-                  configOptions?: AcpConfigOption[];
-               }>('session/set_config_option', {
-                  sessionId: sid,
-                  configId: effOpt.id,
-                  value: resolved.thoughtLevel,
-               }).catch(() => null);
-               if (effSw?.configOptions) {
-                  this.updateTrackConfig(track, effSw.configOptions);
-               }
-            }
-         }
-      }
+      await this.applySavedModelToTrack(track);
 
       const savedMode = readSavedMode();
       if (savedMode) {
@@ -1225,6 +1229,8 @@ export class AgyAcpProxy {
       const sid = String(params.sessionId ?? res.sessionId);
       const track = this.registerSession(sid, cwd, res, params);
       track.hasTurns = true;
+
+      await this.applySavedModelToTrack(track);
 
       const savedMode = readSavedMode();
       if (savedMode) {

@@ -135,6 +135,14 @@ export const BUILTIN_COMMANDS: Array<{
       shortcut: ['alt', 'i'],
    },
    {
+      name: 'usage',
+      detail: 'Show 5-hour & weekly Google Antigravity account quota usage',
+      icon: 'chart',
+      instant: true,
+      aliases: ['quota'],
+      shortcut: ['alt', 'u'],
+   },
+   {
       name: 'rewind',
       detail: 'Restore workspace files to a pre-turn git checkpoint',
       icon: 'history',

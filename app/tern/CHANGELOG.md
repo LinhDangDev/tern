@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- The TypeScript SDK ships an Antigravity example over `agy acp`: an OMP-style surface, ACP proxy, YOLO mode, session recovery, and SVG/Mermaid rendering
+
 ### Changed
 
 - Downloading a remote folder with many subfolders starts copying files sooner, especially on fast connections

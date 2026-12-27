@@ -104,25 +104,28 @@ Or invoke directly without linking:
 
 What the proxy adds on top of `agy acp`:
 - **Orchestrator config dropdowns** (`Planner`, `Worker / Executor`, and `Presets`) surfaced natively in Tern's ACP UI, synced atomically with `~/.gemini/antigravity-cli/settings.json` with transparent worker reload.
-- **Default model auto-sync** on `session/new`.
+- **Default model auto-sync** on `session/new`, `session/load`, and `session/resume`.
 - **Clean `/` autocomplete**: deduplicates `ck:*` / `ck-*` skills, trims multi-line descriptions to single-line hints, adds `--flag` hints, and merges local skills (`~/.omp/agent/skills`, `.claude/skills`, `.agents/skills`).
 - **Commands and context**: `/orch`, `/skills`, `/usage`, `/yolo`, `/restore` (`/checkpoint`), `/btw`, `/export`, `/handoff`, `/stats`, `/pick`, shell commands, Git and clipboard mentions, `/login`, and `/signout` (`/logout` and `/rewind` are Tern's own local commands and never reach the proxy). `/yolo` and `/mode` persist the default mode to `${XDG_CONFIG_HOME:-~/.config}/agy-omp/settings.json` (legacy `~/.agy-omp-settings.json` is migrated).
 - **OMP Visual Rendering**: Streams fenced ` ```svg ` & ` ```mermaid ` diagrams plus automatic `autoGraph` charts (Bar, Line, Pareto Scatter) underneath numeric Markdown tables (`image/svg+xml` or PNG fallback).
 
 ### 2. Standalone OMP-style TSP UI (`agy-omp`) + Tern Launcher Plugin
 
-Run `agy-omp` directly in any Tern terminal (use `/yolo` or `--mode yolo` for auto-approved tool requests without launching the worker with `--dangerously-skip-permissions`; or pass `--dangerously-skip-permissions` / enable **Full permissions (auto-approve)** in `/settings`, and use `agy-omp login [--no-browser|--status]` / `agy-omp logout` from the CLI), or install the Luau launcher plugin (window half only; requires `bun`, `agy`, and `agy-omp` on `PATH`):
+Run `agy-omp` directly in any Tern terminal (use `/yolo` or `--mode yolo` for auto-approved tool requests without launching the worker with `--dangerously-skip-permissions`; or pass `--dangerously-skip-permissions` / enable **Full permissions (auto-approve)** in `/settings`, and use `agy-omp login [--no-browser|--status]` / `agy-omp logout` from the CLI), or install the Luau launcher & session-recovery plugin (`host.luau` + `window.luau`; requires `bun`, `agy`, and `agy-omp` on `PATH`):
 
 ```sh
 tern plugin install ./plugin
 ```
 
-This adds commands to Tern's Command Palette (`Ctrl+Shift+P` / `Cmd+K`):
+Features & Command Palette (`Ctrl+Shift+P` / `Cmd+K`) commands:
 - **New Antigravity (OMP UI) tab**
 - **Open Antigravity (OMP UI) beside**
 - **Continue latest Antigravity (OMP UI) session**
 - **New Antigravity (OMP UI · Full Permissions) tab**
 - **Open Antigravity (OMP UI · Full Permissions) beside**
+- **Restore interrupted Antigravity (OMP UI) sessions** (pick one or restore all interrupted sessions after a restart)
+- **Toggle Antigravity (OMP UI) auto-resume** (automatically resumes interrupted `agy-omp` panes across Tern daemon or machine restarts, including remote hosts when the plugin is installed on the host daemon)
+- **Exit resume hint**: exiting an active `agy-omp` session prints an `agy-omp --resume <sessionId>` command in the terminal scrollback
 
 You can bind any preferred shortcuts to these commands in **Settings › Keyboard**.
 
