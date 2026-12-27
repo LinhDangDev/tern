@@ -35,7 +35,6 @@ import {
    isModeConfigOption,
    isModelConfigOption,
    isYoloModeId,
-   pickAutoApproveOption,
    readOmpSettings,
    readSavedMode,
    resolveCanonicalModeId,
@@ -60,7 +59,7 @@ import type {
    JsonRpcRequest,
    JsonRpcResponse,
 } from './acp/types.ts';
-import { flattenConfigOptions } from './acp/types.ts';
+import { flattenConfigOptions, selectAutoApproveOption } from './acp/types.ts';
 import { CommandRegistry, scanLocalSkills } from './commands/registry.ts';
 import { runBtwQuestion } from './features/btw.ts';
 import { CheckpointManager } from './features/checkpoints.ts';
@@ -2462,7 +2461,7 @@ export class AgyAcpProxy {
             const track = clientSid ? this.sessionsByClient.get(clientSid) : undefined;
             if (this.skipPermissions || track?.yoloMode) {
                const opts = Array.isArray(msg.params?.options) ? msg.params.options : [];
-               const chosen = pickAutoApproveOption(opts);
+               const chosen = selectAutoApproveOption(opts);
                if (chosen) {
                   this.sendToUpstream({
                      jsonrpc: '2.0',

@@ -6,7 +6,6 @@ import { buildEnrichedConfigOptions, buildEnrichedLegacyModes } from '../src/acp
 import {
    ensureYoloInSelectOptions,
    isYoloModeId,
-   pickAutoApproveOption,
    readOmpSettings,
    readSavedMode,
    resolveCanonicalModeId,
@@ -22,6 +21,7 @@ import type {
    AcpPermissionOption,
    AcpSessionModeState,
 } from '../src/acp/types.ts';
+import { selectAutoApproveOption } from '../src/acp/types.ts';
 
 function tempDir(): string {
    const dir = mkdtempSync(join(tmpdir(), 'agy-omp-yolo-settings-'));
@@ -118,9 +118,9 @@ describe('omp-settings XDG persistence and YOLO mode helpers', () => {
          { optionId: 's', name: 'Allow session', kind: 'allow_always' },
          { optionId: 'r', name: 'Reject', kind: 'reject_once' },
       ];
-      expect(pickAutoApproveOption(options)?.optionId).toBe('a');
+      expect(selectAutoApproveOption(options)?.optionId).toBe('a');
       expect(
-         pickAutoApproveOption([{ optionId: 'r', name: 'Reject', kind: 'reject_once' }])
+         selectAutoApproveOption([{ optionId: 'r', name: 'Reject', kind: 'reject_once' }])
       ).toBeUndefined();
    });
 
