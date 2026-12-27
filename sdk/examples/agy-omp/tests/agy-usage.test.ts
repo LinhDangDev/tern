@@ -83,6 +83,46 @@ describe('agy-usage quota helpers', () => {
       expect(tsvSnap?.groups[0]?.buckets[1]?.window).toBe('5h');
 
       expect(parseAgyUsageJson('not json or tsv')).toBeNull();
+
+      const missingAndWrongType = JSON.stringify({
+         response: 'Gemini Models\tWeekly Limit Remaining\t43%\t2026-12-22T14:57:24Z\n',
+         command: {
+            data: {
+               groups: [
+                  {
+                     name: 'Gemini Models',
+                     buckets: [
+                        { id: 'missing', name: 'Weekly', window: 'weekly' },
+                        {
+                           id: 'wrong',
+                           name: 'Five Hour',
+                           window: '5h',
+                           remaining_fraction: '93%',
+                        },
+                     ],
+                  },
+               ],
+            },
+         },
+      });
+      const fallback = parseAgyUsageJson(missingAndWrongType, nowMs);
+      expect(fallback).not.toBeNull();
+      expect(fallback!.groups[0]!.buckets).toHaveLength(1);
+      expect(fallback!.groups[0]!.buckets[0]!.remainingPct).toBe(43);
+
+      const noUsable = JSON.stringify({
+         command: {
+            data: {
+               groups: [
+                  {
+                     name: 'Gemini Models',
+                     buckets: [{ id: 'missing', name: 'Weekly', window: 'weekly' }],
+                  },
+               ],
+            },
+         },
+      });
+      expect(parseAgyUsageJson(noUsable, nowMs)).toBeNull();
    });
 
    test('selectActiveQuotaGroup matches Gemini/Orchestrator vs Claude/GPT models', () => {

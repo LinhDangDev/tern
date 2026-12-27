@@ -4,6 +4,8 @@ import {
    buildOsc7577ClearReport,
    buildOsc7577ResumeReport,
    OSC7577_MAX_BYTES,
+   OSC7577_TOKEN_ENV,
+   subprocessEnv,
 } from '../src/acp/resume-protocol.ts';
 
 const TOKEN = 'spec-token-0123456789abcdefghij';
@@ -91,6 +93,12 @@ describe('OSC 7577 program resume reports', () => {
       expect(buildOsc7577ResumeReport(['relative/prog'], '/tmp', TOKEN, base)).toBeNull();
       expect(buildOsc7577ResumeReport(['-flag'], '/tmp', TOKEN, base)).toBeNull();
       expect(buildOsc7577ResumeReport(['agy-omp', 'line\nbreak'], '/tmp', TOKEN, base)).toBeNull();
+      expect(
+         buildOsc7577ResumeReport(['agy-omp', 'c1\u0085break'], '/tmp', TOKEN, base)
+      ).toBeNull();
+      const c1Cwd = buildOsc7577ResumeReport(['agy-omp'], '/tmp\u009fcwd', TOKEN, base);
+      expect(c1Cwd).not.toBeNull();
+      expect(field(splitBodyAndMac(c1Cwd!).body, 'cwd')).toBeUndefined();
       expect(buildOsc7577ResumeReport(['agy-omp'], '/tmp', '', base)).toBeNull();
       expect(buildOsc7577ResumeReport(['agy-omp'], '/tmp', TOKEN, { ...base, pid: 0 })).toBeNull();
       expect(buildOsc7577ResumeReport([], '/tmp', TOKEN, base)).toBeNull();
@@ -114,5 +122,18 @@ describe('OSC 7577 program resume reports', () => {
       expect(body).toBe('pid=99:time=1795543300:clear=1');
       expect(mac).toBe(createHash('sha256').update(`${body}:${TOKEN}`).digest('hex'));
       expect(buildOsc7577ClearReport('', { pid: 99, now: 1 })).toBeNull();
+   });
+
+   test('subprocessEnv strips OSC7577_TOKEN and preserves other variables', () => {
+      const env = subprocessEnv({
+         PATH: '/usr/bin',
+         HOME: '/home/dev',
+         [OSC7577_TOKEN_ENV]: 'secret-token',
+         UNDEFINED_VALUE: undefined,
+      });
+      expect(env[OSC7577_TOKEN_ENV]).toBeUndefined();
+      expect('UNDEFINED_VALUE' in env).toBe(false);
+      expect(env.PATH).toBe('/usr/bin');
+      expect(env.HOME).toBe('/home/dev');
    });
 });

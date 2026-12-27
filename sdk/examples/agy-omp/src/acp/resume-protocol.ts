@@ -15,9 +15,23 @@ export interface Osc7577ReportOptions {
 function hasControlChars(value: string): boolean {
    for (let i = 0; i < value.length; i += 1) {
       const code = value.charCodeAt(i);
-      if (code <= 0x1f || code === 0x7f) return true;
+      if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
    }
    return false;
+}
+
+/**
+ * Returns a copy of `source` without the OSC 7577 resume token.
+ * Subprocess boundaries must strip it so only this process can update its
+ * pane's resume record.
+ */
+export function subprocessEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+   const env: Record<string, string> = {};
+   for (const [key, value] of Object.entries(source)) {
+      if (key === OSC7577_TOKEN_ENV || value === undefined) continue;
+      env[key] = value;
+   }
+   return env;
 }
 
 function isAbsoluteForPlatform(value: string, platform: NodeJS.Platform): boolean {

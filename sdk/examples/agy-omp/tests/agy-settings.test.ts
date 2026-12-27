@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -69,6 +69,69 @@ describe('agy-settings & Orchestrator config sync', () => {
          planner: 'Gemini 4 Carbon (High)',
          executor: 'Gemini 4 Neon (High)',
       });
+      expect(existsSync(`${file}.lock`)).toBe(false);
+   });
+
+   test('partial orchestrator updates preserve object-form executor and unknown fields', () => {
+      const file = makeTempSettings({
+         orchestrator: {
+            planner: 'Gemini 4 Neon (High)',
+            executor: { model: 'Gemini 4 Hydrogen', effort: 'low', custom: true },
+            routing: 'balanced',
+         },
+      });
+
+      const res = updateAgyCliSettings(
+         { orchestrator: { planner: 'Gemini 4 Carbon (High)' } },
+         file
+      );
+      expect(res.ok).toBe(true);
+      const saved = JSON.parse(readFileSync(file, 'utf8'));
+      expect(saved.orchestrator).toEqual({
+         planner: 'Gemini 4 Carbon (High)',
+         executor: { model: 'Gemini 4 Hydrogen', effort: 'low', custom: true },
+         routing: 'balanced',
+      });
+   });
+
+   test('does not restore effort for unresolved models or unadvertised effort values', () => {
+      const configOptions: AcpConfigOption[] = [
+         {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'gemini-4-neon',
+            options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+         },
+         {
+            id: 'thought_level',
+            name: 'Thinking Level',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: 'low',
+            options: [{ value: 'low', name: 'Low' }],
+         },
+      ];
+      const legacyModels: AcpLegacyModel[] = [
+         { modelId: 'removed-model-high', name: 'Removed Model (High)' },
+         { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+      ];
+
+      expect(resolveAcpModelTarget('Removed Model (High)', configOptions, legacyModels)).toEqual({
+         legacyModelId: 'removed-model-high',
+      });
+      expect(
+         computeModelRestorePlan('Removed Model (High)', configOptions, legacyModels)
+      ).toBeNull();
+
+      expect(resolveAcpModelTarget('Gemini 4 Neon (XHigh)', configOptions, legacyModels)).toEqual({
+         modelValue: 'gemini-4-neon',
+         legacyModelId: 'gemini-4-neon-xhigh',
+      });
+      expect(
+         computeModelRestorePlan('Gemini 4 Neon (XHigh)', configOptions, legacyModels)
+      ).toBeNull();
    });
 
    test('resolves display names and legacy IDs into ACP configOptions model + thought_level', () => {

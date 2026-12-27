@@ -1,3 +1,6 @@
+import { subprocessEnv } from './resume-protocol.ts';
+
+/** A single quota bucket (for example five-hour or weekly) within a model group. */
 export interface AgyQuotaBucket {
    id: string;
    name: string;
@@ -134,11 +137,17 @@ export function parseAgyUsageJson(raw: string, fetchedAt = Date.now()): AgyQuota
                         ? b.window.trim()
                         : inferWindowFromName(name);
                   const rawRem =
-                     typeof b.remaining_fraction === 'number'
+                     typeof b.remaining_fraction === 'number' &&
+                     Number.isFinite(b.remaining_fraction)
                         ? b.remaining_fraction
-                        : typeof b.remainingFraction === 'number'
+                        : typeof b.remainingFraction === 'number' &&
+                            Number.isFinite(b.remainingFraction)
                           ? b.remainingFraction
-                          : 1;
+                          : undefined;
+                  if (rawRem === undefined) {
+                     // Missing or wrong-type quota data must not render as "Full".
+                     continue;
+                  }
                   const remainingFraction = clamp01(rawRem);
                   const remainingPct = Math.round(remainingFraction * 100);
                   const usedFraction = clamp01(1 - remainingFraction);
@@ -164,13 +173,15 @@ export function parseAgyUsageJson(raw: string, fetchedAt = Date.now()): AgyQuota
                   });
                }
             }
-            groups.push({
-               name: g.name,
-               ...(typeof g.description === 'string' && g.description.trim()
-                  ? { description: g.description.trim() }
-                  : {}),
-               buckets,
-            });
+            if (buckets.length > 0) {
+               groups.push({
+                  name: g.name,
+                  ...(typeof g.description === 'string' && g.description.trim()
+                     ? { description: g.description.trim() }
+                     : {}),
+                  buckets,
+               });
+            }
          }
          if (groups.length > 0) {
             return {
@@ -352,7 +363,7 @@ export async function fetchAgyUsage(opts?: {
          stdin: 'ignore',
          stdout: 'pipe',
          stderr: 'pipe',
-         env: { ...process.env },
+         env: subprocessEnv(),
       });
 
       const timeoutPromise = new Promise<'timeout'>(resolve => {

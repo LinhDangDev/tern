@@ -1,19 +1,32 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+   closeSync,
+   existsSync,
+   mkdirSync,
+   openSync,
+   readFileSync,
+   renameSync,
+   statSync,
+   unlinkSync,
+   writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { AcpConfigOption, AcpLegacyModel } from './types.ts';
 import { flattenConfigOptions } from './types.ts';
 
+/** Normalized planner/executor pair used by the OMP-style Orchestrator UI. */
 export interface AgyOrchestratorConfig {
    planner: string;
    executor: string;
 }
 
+/** Shape of `~/.gemini/antigravity-cli/settings.json` fields used by agy-omp. */
 export interface AgyCliSettings {
    model?: string;
    orchestrator?: {
       planner?: string | { model?: string; effort?: string };
       executor?: string | { model?: string; effort?: string };
+      [key: string]: unknown;
    };
    [key: string]: unknown;
 }
@@ -157,9 +170,60 @@ export function defaultOrchestratorConfig(): AgyOrchestratorConfig {
    return orchestratorConfigFromSettings({});
 }
 
+function sleepSync(ms: number): void {
+   const wait = new Int32Array(new SharedArrayBuffer(4));
+   Atomics.wait(wait, 0, 0, ms);
+}
+
+function acquireSettingsLock(lockPath: string, timeoutMs = 2_000): (() => void) | null {
+   const startedAt = Date.now();
+   while (true) {
+      try {
+         const fd = openSync(lockPath, 'wx');
+         writeFileSync(fd, `${process.pid}\n`, 'utf8');
+         closeSync(fd);
+         return () => {
+            try {
+               unlinkSync(lockPath);
+            } catch {
+               // lock already removed
+            }
+         };
+      } catch (err) {
+         const code = (err as NodeJS.ErrnoException | undefined)?.code;
+         if (code !== 'EEXIST') return null;
+         try {
+            const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+            if (ageMs > 30_000) unlinkSync(lockPath);
+         } catch {
+            // lock vanished or cannot be inspected; retry
+         }
+         if (Date.now() - startedAt >= timeoutMs) return null;
+         sleepSync(10);
+      }
+   }
+}
+
+function mergeOrchestratorPatch(
+   current: AgyCliSettings,
+   patch: Partial<AgyOrchestratorConfig>
+): NonNullable<AgyCliSettings['orchestrator']> {
+   const raw = current.orchestrator;
+   const existing: NonNullable<AgyCliSettings['orchestrator']> =
+      raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+   if (patch.planner !== undefined) existing.planner = patch.planner;
+   if (patch.executor !== undefined) existing.executor = patch.executor;
+   return existing;
+}
+
 /**
- * Atomically updates selected keys in `~/.gemini/antigravity-cli/settings.json`
- * while preserving all unrelated fields (permissions, trustedWorkspaces, etc.).
+ * Explicit global-default update for `~/.gemini/antigravity-cli/settings.json`.
+ *
+ * Writes are serialized with a sibling lock file and re-read the on-disk file
+ * under that lock so concurrent agy-omp panes merge rather than overwrite each
+ * other. Unrelated top-level keys and untouched Orchestrator fields are
+ * preserved. Session-only model/mode choices should stay session-local instead
+ * of calling this function.
  */
 export function updateAgyCliSettings(
    patch: {
@@ -168,36 +232,34 @@ export function updateAgyCliSettings(
    },
    filePath = DEFAULT_AGY_SETTINGS_PATH
 ): { ok: boolean; error?: string; settings: AgyCliSettings } {
-   let current: AgyCliSettings;
-   try {
-      current = readAgyCliSettings(filePath);
-   } catch (err) {
-      return {
-         ok: false,
-         error: err instanceof Error ? err.message : String(err),
-         settings: {},
-      };
-   }
-   const next: AgyCliSettings = { ...current };
-
-   if (patch.model !== undefined) {
-      next.model = patch.model;
-   }
-
-   if (patch.orchestrator) {
-      const existing = orchestratorConfigFromSettings(current);
-      next.orchestrator = {
-         planner: patch.orchestrator.planner ?? existing.planner,
-         executor: patch.orchestrator.executor ?? existing.executor,
-      };
-   }
-
+   let release: (() => void) | null = null;
    try {
       const dir = dirname(filePath);
       if (!existsSync(dir)) {
          mkdirSync(dir, { recursive: true });
       }
-      const tmp = `${filePath}.tmp.${process.pid}`;
+      const lockPath = `${filePath}.lock`;
+      release = acquireSettingsLock(lockPath);
+      if (!release) {
+         return {
+            ok: false,
+            error: `Timed out waiting for settings lock ${lockPath}`,
+            settings: {},
+         };
+      }
+
+      const current = readAgyCliSettings(filePath);
+      const next: AgyCliSettings = { ...current };
+
+      if (patch.model !== undefined) {
+         next.model = patch.model;
+      }
+
+      if (patch.orchestrator) {
+         next.orchestrator = mergeOrchestratorPatch(current, patch.orchestrator);
+      }
+
+      const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
       writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
       renameSync(tmp, filePath);
       return { ok: true, settings: next };
@@ -205,8 +267,10 @@ export function updateAgyCliSettings(
       return {
          ok: false,
          error: err instanceof Error ? err.message : String(err),
-         settings: next,
+         settings: {},
       };
+   } finally {
+      release?.();
    }
 }
 
@@ -295,14 +359,16 @@ export function resolveAcpModelTarget(
    const matchedCfg = flatModels.find(
       o => o.value.toLowerCase() === baseId || o.name.toLowerCase() === baseName
    );
+   const modelResolved = Boolean(matchedCfg || legacyMatch);
 
-   const matchedEffort = normalizedEffort
-      ? (flatEfforts.find(
-           e =>
-              e.value.toLowerCase() === normalizedEffort ||
-              e.name.toLowerCase() === normalizedEffort
-        )?.value ?? normalizedEffort)
-      : undefined;
+   const matchedEffort =
+      normalizedEffort && modelResolved
+         ? flatEfforts.find(
+              e =>
+                 e.value.toLowerCase() === normalizedEffort ||
+                 e.name.toLowerCase() === normalizedEffort
+           )?.value
+         : undefined;
 
    return {
       ...(matchedCfg ? { modelValue: matchedCfg.value } : {}),
@@ -338,9 +404,11 @@ export function computeModelRestorePlan(
       configOptions.find(o => o.category === 'thought_level') ??
       configOptions.find(o => /(effort|thought|reason)/i.test(o.id) && o.type === 'select');
 
-   const needsModel = Boolean(
-      resolved.modelValue && resolved.modelValue !== String(modelOpt?.currentValue ?? '')
-   );
+   if (!resolved.modelValue || !modelOpt) {
+      return null;
+   }
+
+   const needsModel = resolved.modelValue !== String(modelOpt.currentValue ?? '');
    const needsEffort = Boolean(
       resolved.thoughtLevel &&
       effortOpt &&
@@ -352,7 +420,7 @@ export function computeModelRestorePlan(
    }
 
    return {
-      modelConfigId: modelOpt?.id ?? 'model',
+      modelConfigId: modelOpt.id ?? 'model',
       ...(needsModel ? { modelValue: resolved.modelValue } : {}),
       ...(needsEffort && effortOpt
          ? { effortConfigId: effortOpt.id, thoughtLevel: resolved.thoughtLevel }

@@ -1,9 +1,13 @@
+import { subprocessEnv } from './resume-protocol.ts';
+
+/** Result of `agy login --status` parsed for display. */
 export interface AgyAuthStatus {
    signedIn: boolean;
    detail: string;
    error?: string;
 }
 
+/** Result of a non-interactive `agy login` or `agy logout` invocation. */
 export interface AgyAuthCommandResult {
    ok: boolean;
    exitCode: number;
@@ -79,7 +83,7 @@ async function runAuthCliProcess(
    opts: {
       binary?: string;
       timeoutMs: number;
-      onChunk?: (chunk: string) => void;
+      onChunk?: (chunk: string, source: 'stdout' | 'stderr') => void;
    }
 ): Promise<{
    stdout: string;
@@ -98,7 +102,7 @@ async function runAuthCliProcess(
          stdin: 'ignore',
          stdout: 'pipe',
          stderr: 'pipe',
-         env: { ...process.env },
+         env: subprocessEnv(),
       });
 
       const timeoutPromise = new Promise<'timeout'>(resolve => {
@@ -110,11 +114,11 @@ async function runAuthCliProcess(
       const runPromise = Promise.all([
          readTextStream(proc.stdout as ReadableStream<Uint8Array>, c => {
             liveOut += c;
-            opts.onChunk?.(c);
+            opts.onChunk?.(c, 'stdout');
          }),
          readTextStream(proc.stderr as ReadableStream<Uint8Array>, c => {
             liveErr += c;
-            opts.onChunk?.(c);
+            opts.onChunk?.(c, 'stderr');
          }),
          proc.exited,
       ]);
@@ -234,32 +238,34 @@ export async function runAgyLogin(opts?: {
 }): Promise<AgyAuthCommandResult> {
    const timeoutMs = opts?.timeoutMs ?? 180_000;
    const seenUrls = new Set<string>();
-   let chunkBuffer = '';
+   const buffers: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };
+   const emitUrls = (text: string) => {
+      for (const url of extractAuthUrls(text)) {
+         if (!seenUrls.has(url)) {
+            seenUrls.add(url);
+            opts?.onUrl?.(url);
+         }
+      }
+   };
 
    const res = await runAuthCliProcess(['login', ...(opts?.noBrowser ? ['--no-browser'] : [])], {
       binary: opts?.binary,
       timeoutMs,
-      onChunk: chunk => {
-         chunkBuffer += chunk;
-         const lines = chunkBuffer.split(/\r?\n/);
-         chunkBuffer = lines.pop() ?? '';
-         for (const line of lines) {
-            for (const url of extractAuthUrls(line)) {
-               if (!seenUrls.has(url)) {
-                  seenUrls.add(url);
-                  opts?.onUrl?.(url);
-               }
-            }
-         }
+      onChunk: (chunk, source) => {
+         const combined = buffers[source] + chunk;
+         const lines = combined.split(/\r?\n/);
+         buffers[source] = lines.pop() ?? '';
+         for (const line of lines) emitUrls(line);
       },
    });
 
-   for (const url of extractAuthUrls(`${res.stdout}\n${res.stderr}`)) {
-      if (!seenUrls.has(url)) {
-         seenUrls.add(url);
-         opts?.onUrl?.(url);
-      }
-   }
+   // Flush any partial line left on each stream after exit.
+   emitUrls(buffers.stdout);
+   emitUrls(buffers.stderr);
+   buffers.stdout = '';
+   buffers.stderr = '';
+
+   emitUrls(`${res.stdout}\n${res.stderr}`);
    const urls = [...seenUrls];
 
    if (res.spawnError) {
@@ -308,7 +314,7 @@ export async function runInteractiveAuthSubcommand(
       stdin: 'inherit',
       stdout: 'inherit',
       stderr: 'inherit',
-      env: { ...process.env },
+      env: subprocessEnv(),
    });
    return proc.exited;
 }

@@ -5,7 +5,6 @@ import {
    type AcpConfigOption,
    type AcpConfigSelectGroup,
    type AcpConfigSelectOption,
-   type AcpPermissionOption,
    type AcpSessionMode,
    flattenConfigOptions,
 } from './types.ts';
@@ -240,22 +239,6 @@ export function resolveCanonicalModeId(
    const entries = collectAdvertisedModeEntries(configOptions, availableModes);
    const match = entries.find(m => m.id.toLowerCase() === low || m.name.toLowerCase() === low);
    return match ? match.id : trimmed;
-}
-
-/**
- * Selects the best approval option when YOLO mode auto-approves a permission prompt.
- * Prefers `allow_once` so disabling YOLO later does not leave permanent allowlist entries.
- */
-export function pickAutoApproveOption(
-   options: AcpPermissionOption[]
-): AcpPermissionOption | undefined {
-   const allowOpts = options.filter(o => o.kind !== 'reject_once' && o.kind !== 'reject_always');
-   if (allowOpts.length === 0) return undefined;
-   return (
-      allowOpts.find(o => o.kind === 'allow_once') ??
-      allowOpts.find(o => o.kind === 'allow_always') ??
-      allowOpts[0]
-   );
 }
 
 /**
