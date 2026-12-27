@@ -23,7 +23,7 @@ function makeSettings(overrides: Partial<UiSettings> = {}): UiSettings {
       toolPreviewLines: DEFAULT_TOOL_PREVIEW_LINES,
       showRate: true,
       showUsage: true,
-      syncAgySettings: true,
+      syncAgySettings: false,
       permissionStyle: 'inline',
       showTodoHud: true,
       useToasts: true,
@@ -140,7 +140,7 @@ describe('Native OMP Prefs Builder', () => {
 
       const modifiedCtx = makePrefsContext({
          settings: makeSettings({
-            syncAgySettings: false, // models (+1)
+            syncAgySettings: true, // models (+1)
             permissionStyle: 'modal', // session (+1)
             autoApprovePermissions: true, // session (+2)
             diffMode: 'split', // display (+1)

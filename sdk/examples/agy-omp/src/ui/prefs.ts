@@ -267,7 +267,7 @@ export function buildPrefsSections(ctx: PrefsBuildContext): PrefsSectionDef[] {
    const currentEffortVal =
       ctx.effortSteps.length > 0 ? (ctx.effortValue ?? ctx.effortSteps[0]!.id) : 'none';
 
-   const syncAgyOn = ctx.settings.syncAgySettings !== false;
+   const syncAgyOn = ctx.settings.syncAgySettings === true;
 
    const workerCandidates = getOrchestratorWorkerCandidates(ctx.legacyModels?.availableModels);
    const makeRoleOptions = (currentVal: string): PrefsChoiceOption[] => {
@@ -329,10 +329,10 @@ export function buildPrefsSections(ctx: PrefsBuildContext): PrefsSectionDef[] {
          },
          {
             id: 'ui:syncAgySettings',
-            label: 'Sync default model with agy settings.json',
-            hint: 'Load saved model on startup and persist model switches',
-            changed: !syncAgyOn,
-            defaultLabel: 'On',
+            label: 'Sync model with agy settings.json (global)',
+            hint: 'Off by default: opt in to load the saved model on startup and persist model switches',
+            changed: syncAgyOn,
+            defaultLabel: 'Off',
             control: {
                k: 'switch',
                on: syncAgyOn,
