@@ -19,7 +19,6 @@ import type { AgyOrchestratorConfig } from './acp/agy-settings.ts';
 import {
    computeModelRestorePlan,
    defaultOrchestratorConfig,
-   formatAgySettingsModelName,
    formatOrchestratorSummary,
    getOrchestratorWorkerCandidates,
    isOrchestratorModelId,
@@ -1489,7 +1488,6 @@ export class AgyAcpProxy {
                { sessionId: track.upstreamSessionId, configId: 'model', value: switchModelId }
             );
             if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
-            this.persistActiveModelName(track);
          }
 
          const reload = await this.reloadWorkerTransparently(track);
@@ -1574,9 +1572,6 @@ export class AgyAcpProxy {
 
       if (track && Array.isArray(res?.configOptions)) {
          this.updateTrackConfig(track, res.configOptions as AcpConfigOption[]);
-         if (configId === 'model' || configId === 'thought_level') {
-            this.persistActiveModelName(track);
-         }
          const orch = this.readOrchestratorConfigSafe();
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
@@ -1634,21 +1629,6 @@ export class AgyAcpProxy {
                : `Switched to ${track.currentModeValue}`,
          });
       }
-   }
-
-   private persistActiveModelName(track: SessionTrack): void {
-      const mOpt = track.rawConfigOptions.find(o => o.category === 'model');
-      const eOpt = track.rawConfigOptions.find(o => o.category === 'thought_level');
-      if (!mOpt) return;
-      const mName =
-         flattenConfigOptions(mOpt.options).find(o => o.value === mOpt.currentValue)?.name ??
-         String(mOpt.currentValue);
-      const eName = eOpt
-         ? (flattenConfigOptions(eOpt.options).find(o => o.value === eOpt.currentValue)?.name ??
-           String(eOpt.currentValue))
-         : null;
-      const formatted = formatAgySettingsModelName(mName, eName);
-      if (formatted) updateAgyCliSettings({ model: formatted });
    }
 
    /**
@@ -2196,7 +2176,6 @@ export class AgyAcpProxy {
             { sessionId: track.upstreamSessionId, configId: 'model', value: targetId }
          );
          if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
-         this.persistActiveModelName(track);
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
             track.legacyModels,
@@ -2266,7 +2245,6 @@ export class AgyAcpProxy {
             }
          );
          if (sw?.configOptions) this.updateTrackConfig(track, sw.configOptions);
-         this.persistActiveModelName(track);
          const reload = await this.reloadWorkerTransparently(track);
          const enriched = buildEnrichedConfigOptions(
             track.rawConfigOptions,
