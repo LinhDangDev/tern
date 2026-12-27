@@ -24,6 +24,10 @@ web page. Every SDK's `dashboard` example follows it.
 | Go | [`go/tern/`](go/tern) | `github.com/stencil-hq/tern/sdk/go/tern` |
 | TypeScript | [`typescript/`](typescript) | `@stencil-hq/tern` |
 
+The optional [Antigravity example](examples/agy-omp/) shows two ways to
+connect an agent: pass ACP messages to Tern's chat over stdio or draw a
+standalone chat over TSP. It includes a Luau launcher and runs with Bun.
+
 ## Plugins
 
 [`plugins/examples/`](plugins/examples) holds example plugins, one

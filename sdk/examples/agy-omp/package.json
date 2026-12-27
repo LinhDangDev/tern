@@ -17,7 +17,13 @@
     "bun"
   ],
   "type": "module",
+  "bin": {
+    "agy-omp": "./src/index.ts",
+    "agy-acp-omp": "./src/acp-proxy.ts"
+  },
   "scripts": {
+    "start": "bun run src/index.ts",
+    "proxy": "bun run src/acp-proxy.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
